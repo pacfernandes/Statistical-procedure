@@ -44,6 +44,20 @@ The exported Excel report includes:
 - Explanatory notes
 - A statistical glossary
 
+## License and Intellectual Property
+
+Copyright © 2026 Pedro Alexandre Clemente Fernandes, PhD.
+
+All rights reserved.
+
+This software is distributed under a Restricted Scientific Research Software License.
+
+Its use is limited to authorised scientific and academic research activities. Redistribution, modification, commercial exploitation, and use in other research projects require prior written authorisation, except where permitted by applicable law.
+
+Scientific publications resulting from the use of this software must appropriately acknowledge and cite the software and its author.
+
+See the LICENSE file for the complete terms.
+
 ## Author
 
 Pedro Fernandes, PhD
