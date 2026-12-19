@@ -2,6 +2,8 @@
 """Comparação simples de duas folhas Excel — executar com F5 no Spyder.
 Instalar: python -m pip install pandas numpy scipy openpyxl matplotlib pillow xlsxwriter
 Os cálculos estão nas funções resumo(), mann_whitney() e analisar().
+
+Autor: Pedro Fernandes
 """
 from __future__ import annotations
 
@@ -26,7 +28,7 @@ from openpyxl.utils import get_column_letter
 
 # Configuração estatística: dois grupos independentes, teste bilateral.
 ALFA = 0.05
-VERSAO = '6 — seleção independente e exportação revista'
+VERSAO = '9 — publicação científica ADORA'
 FOLHAS = ('Form responses Group 1', 'Form responses group 2')
 TIPOS = ('Pergunta', 'Sociodemográfico numérico', 'Categórica (moda)', 'Ignorar')
 
@@ -414,6 +416,67 @@ def validar_estrutura_excel(ficheiro):
                 ElementTree.fromstring(pacote.read(nome))
 
 
+def resultados_artigo(g1, g2, configuracao, decimal=','):
+    """Frequências por respostas válidas e texto científico em inglês."""
+    freq, textos, conhecimentos = [], [], []
+    for c1, c2, tipo in configuracao:
+        if tipo == 'Ignorar' or not (c1 or c2):
+            continue
+        ident = {'Variável G1': c1 or '', 'Variável G2': c2 or '', 'Tipo': tipo}
+        grupos = []
+        for df, c, nome in [(g1,c1,'CNS'), (g2,c2,'GCN')]:
+            if c is None:
+                grupos.append(None); continue
+            raw = df[c].loc[~df[c].map(vazio)]
+            v = list(numeros(df[c],decimal)) if tipo != 'Categórica (moda)' else [' '.join(str(x).strip().split()) for x in raw]
+            # Canonicalize the order of explicitly named knowledge dimensions.
+            def dimensoes(x):
+                t = re.sub(r'[–—‑]', '-', str(x).casefold())
+                t = re.sub(r'know[ -]+how[ -]+to[ -]+be', 'know-how-to-be', t)
+                t = re.sub(r'know[ -]+why', 'know-why', t)
+                t = re.sub(r'know[ -]+how', 'know-how', t)
+                return tuple(k for k in ('know-why','know-how','know-how-to-be') if re.search(r'(?<![\w-])'+k+r'(?![\w-])',t))
+            ds = [dimensoes(x) for x in v] if tipo == 'Categórica (moda)' else []
+            if ds and all(ds):
+                v = [' + '.join(d) for d in ds]
+                for k in ('know-why','know-how','know-how-to-be'):
+                    n = sum(k in d for d in ds)
+                    conhecimentos.append({**ident,'Grupo':nome,'Dimensão':k,'n':n,'N válido':len(v),'Percentagem':100*n/len(v)})
+            grupos.append((v,len(df),nome))
+        cats = sorted(set(x for g in grupos if g is not None for x in g[0]),key=lambda x: (str(type(x)),x))
+        if tipo == 'Pergunta' and cats and set(cats).issubset({1,2,3}):
+            cats = [1.,2.,3.]
+        partes = []
+        for g in grupos:
+            if g is None: continue
+            v,total,nome = g; n=len(v); cont=Counter(v)
+            for cat in cats:
+                freq.append({**ident,'Grupo':nome,'Categoria':cat,'n':cont[cat],'N válido':n,'N total':total,'Omissos':total-n,'Percentagem':100*cont[cat]/n if n else np.nan})
+            if not n:
+                partes.append(f'{nome}: no valid responses.'); continue
+            if tipo == 'Sociodemográfico numérico':
+                sd = f'{np.std(v,ddof=1):.2f}' if n>1 else 'undefined'
+                partes.append(f'{nome}: mean = {np.mean(v):.2f}, SD = {sd} (n = {n}).')
+            elif tipo == 'Pergunta':
+                q = np.quantile(v,[.25,.5,.75]); partes.append(f'{nome}: Mdn = {q[1]:g}, IQR = {q[2]-q[0]:g} (n = {n}); '+', '.join(f'{cat:g}: {cont[cat]} ({100*cont[cat]/n:.1f}%)' for cat in cats)+'.')
+            else:
+                partes.append(f'{nome} (n = {n}): '+', '.join(f'{cat}: {cont[cat]} ({100*cont[cat]/n:.1f}%)' for cat in cats)+'.')
+        pval = np.nan
+        if tipo == 'Pergunta' and all(g is not None and len(g[0]) for g in grupos):
+            a,b = [np.asarray(g[0]) for g in grupos]; t=mann_whitney(a,b); pval=t['p']
+            ps='p < 0.001' if pval<.001 else f'p = {pval:.3f}'
+            z,r=t['Z'],t['r']; zs=f'{z:.2f}' if np.isfinite(z) else 'undefined'; rs=f'{r:.3f}' if np.isfinite(r) else 'undefined'
+            partes.append(f'Mann–Whitney U (CNS) = {t["U"]:g}, Z = {zs}, {ps}, r = {rs}.')
+            if pval<ALFA:
+                partes.append('Response distributions differed significantly; '+('CNS' if z>0 else 'GCN')+' had higher ranks (higher numerical codes).')
+            else: partes.append('No statistically significant difference was detected; this does not establish equivalence.')
+        textos.append({**ident,'p':pval,'Resultados (EN)':' '.join(partes)})
+    valid=[t for t in textos if np.isfinite(t['p'])]
+    sig=sum(t['p']<ALFA for t in valid)
+    geral=pd.DataFrame([{'Síntese (EN)':f'Of {len(valid)} selected paired numerical comparisons, {sig} reached the nominal significance threshold of 0.05. Tests were unadjusted for multiplicity. These exploratory findings describe self-reported perceptions, not objectively measured competence. Differences cannot be attributed solely to professional category because potential confounders were not adjusted for. Non-significant findings do not establish equivalence.'}])
+    return pd.DataFrame(freq),pd.DataFrame(conhecimentos),pd.DataFrame(textos),geral
+
+
 def guardar_resultados(destino, g1, g2, configuracao, decimal=',', folhas=FOLHAS, origem=''):
     """Gravar com XlsxWriter, sem comentários VML nem formatos condicionais."""
     if importlib.util.find_spec('xlsxwriter') is None:
@@ -425,6 +488,7 @@ def guardar_resultados(destino, g1, g2, configuracao, decimal=',', folhas=FOLHAS
     if origem and destino.resolve() == Path(origem).resolve():
         raise ValueError('Guarde os resultados num ficheiro diferente do original.')
     perguntas, socio, categorias, graficos, avisos = analisar(g1, g2, configuracao, decimal)
+    freq, conhecimentos, textos, geral = resultados_artigo(g1, g2, configuracao, decimal)
     identificacao = identificar_colunas(g1, g2, configuracao, folhas)
     fd, temporario = tempfile.mkstemp(suffix='.xlsx', dir=destino.parent)
     os.close(fd)
@@ -444,7 +508,8 @@ def guardar_resultados(destino, g1, g2, configuracao, decimal=',', folhas=FOLHAS
             texto = livro.add_format({'text_wrap': True, 'valign': 'top'})
             for nome, tabela in [('Comparacao', perguntas), ('Sociodemograficos', socio),
                                  ('Categoricas', categorias), ('Legenda', legenda(folhas)),
-                                 ('Identificacao', identificacao)]:
+                                 ('Identificacao', identificacao), ('Percentagens', freq),
+                                 ('Conhecimento_dimensoes', conhecimentos), ('Resultados_artigo', textos), ('Sintese_artigo', geral)]:
                 if tabela.empty:
                     continue
                 tabela.to_excel(writer, sheet_name=nome, index=False,
@@ -457,7 +522,7 @@ def guardar_resultados(destino, g1, g2, configuracao, decimal=',', folhas=FOLHAS
                     ws.write_string(0, j, str(titulo), cabecalho)
                     formato = media if str(titulo).startswith('Média —') else valor_p if titulo == 'p' else numero
                     largura = 38 if j < 2 else 18
-                    if titulo == 'Observações':
+                    if titulo in ('Observações', 'Resultados (EN)', 'Síntese (EN)'):
                         formato, largura = texto, 95
                         for i, comentario in enumerate(tabela[titulo], start=1):
                             ws.set_row(i, min(200, max(60, 15*(len(str(comentario))//90 + 2))))
@@ -487,7 +552,7 @@ def guardar_resultados(destino, g1, g2, configuracao, decimal=',', folhas=FOLHAS
                                      'description': str(titulo)[:250]})
                     linha += int(np.ceil(altura / 20)) + 2
             livro.set_properties({'title': 'Comparação dos dois grupos',
-                                  'comments': 'Versão 6. Mann–Whitney bilateral assintótico; '
+                                  'comments': 'Versão 7. Mann–Whitney bilateral assintótico; '
                                   'p < 0,05, sem Holm. r = |Z| / raiz(n1+n2).'})
         validar_estrutura_excel(temporario)
         os.replace(temporario, destino)
@@ -524,7 +589,7 @@ def interface():
 
     ttk.Label(painel, text='Média · Moda · Mediana (Mdn) · IQR · mínimo · máximo · U · Z · p · r',
               font=('Arial', 16, 'bold')).pack(anchor='w')
-    ttk.Label(painel, text='Sociodemográficos: também média e desvio-padrão. Box plots incluídos. p < 0,05, sem Holm.').pack(anchor='w', pady=6)
+    ttk.Label(painel, text='Sociodemográficos: também média e desvio-padrão. Percentagens, texto científico e box plots incluídos. p < 0,05, sem Holm.').pack(anchor='w', pady=6)
     def mostrar_legenda():
         janela = tk.Toplevel(root)
         janela.title('Legenda dos resultados')
@@ -747,10 +812,182 @@ def interface():
             messagebox.showerror('Não foi possível calcular', str(erro))
         finally:
             root.config(cursor='')
+    ttk.Button(painel, text='Gerar relatório e tabelas científicas — ADORA…', command=lambda: dialogo_adora(root)).pack(fill='x', pady=8)
     ttk.Button(painel, text='Calcular e guardar Excel com box plots…', command=guardar).pack(fill='x', pady=8)
     ttk.Label(painel, textvariable=estado, wraplength=1000).pack(anchor='w', pady=4)
     root.mainloop()
 
+
+
+ROTULOS_ADORA = ['Female', 'Male', 'Age, mean (SD)', 'Professional experience, years, mean (SD)', 'Specialist experience, years, mean (SD)', 'Master’s degree', 'Bachelor’s degree', 'Specific disaster training', 'No training or mission', 'Mission participation', 'Adult ICU / adult medical specialties', 'Operating room', 'Adult emergency department', 'Obstetric / puerperium service', 'Psychiatry', 'Primary care', 'Inpatient wards (adult / pediatric in CNS; adult in GCN)', 'Pediatric inpatient / emergency', 'Pediatric/neonatal ICU (CNS code also includes general emergency)', 'Undefined practice code 9 (CNS)', 'Rehabilitation', 'Perioperative', 'Mental health and psychiatry', 'Child health and pediatrics', 'Maternal and obstetric', 'Chronic illness', 'Palliative care', 'Family health', 'Community and public health', 'Critical care specialty (not separately coded)', 'Prehospital emergency care', 'Infection prevention and control', 'Digestive endoscopy', 'Clinical supervision', 'Tissue viability and wound care', 'Dialysis', 'General care nurses']
+CRITERIOS_ADORA = [('Criterion 1.1', 'Recognize information-gathering procedures'), ('Criterion 1.2', 'Recognize information sources'), ('Criterion 1.3', 'Identify critical information'), ('Criterion 1.4', 'Communicate effectively and assertively'), ('Criterion 2.1', 'Recognize guidelines for resources and procedures'), ('Criterion 2.2', 'Identify resource needs'), ('Criterion 2.3', 'Recognize applicable documents and procedures'), ('Criterion 2.4', 'Communicate effectively and assertively'), ('Criterion 3.1', 'Recognize procedures for gathering risk and hazard information'), ('Criterion 3.2', 'Recognize risks and hazards associated with nursing interventions'), ('Criterion 4.1', 'Recognize information analysis procedures'), ('Criterion 4.2', 'Assess information quality'), ('Criterion 4.3', 'Select, format and correlate relevant information'), ('Criterion 4.4', 'Synthesize and interpret relevant information'), ('Criterion 5.1', 'Recognize procedures for implementing strategic objectives'), ('Criterion 5.2', 'Assess priority health interventions'), ('Criterion 5.3', 'Redefine nursing intervention objectives'), ('Criterion 6.1', 'Recognize action plan development procedures'), ('Criterion 6.2', 'Determine nursing interventions'), ('Criterion 6.3', 'Organize intervention resources'), ('Criterion 6.4', 'Delegate interventions'), ('Criterion 6.5', 'Demonstrate leadership'), ('Criterion 7.1', 'Recognize procedures for implementing strategic objectives'), ('Criterion 7.2', 'Assess priority health interventions'), ('Criterion 7.3', 'Redefine nursing intervention objectives'), ('Criterion 7.4', 'Recognize action plan communication procedures'), ('Criterion 7.5', 'Establish effective communication'), ('Criterion 8.1', 'Recognize procedures leading to nursing interventions'), ('Criterion 8.2', 'Maintain continuous information flow'), ('Criterion 9.1', 'Recognize outcome assessment procedures'), ('Criterion 9.2', 'Compare achieved and expected intervention outcomes')]
+
+def gerar_tabelas_adora(origem, destino):
+    """Formato ADORA original: cabeçalhos 1–3, participantes 4–183.
+    Rejeita alterações de estrutura e códigos inválidos; não inclui as legendas.
+    """
+    from openpyxl import load_workbook, Workbook
+    from openpyxl.styles import Font, PatternFill, Alignment
+    from docx import Document
+    from docx.shared import Pt, Cm
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+    from scipy.stats import norm
+    import scipy, sys
+    w = load_workbook(origem, data_only=True)
+    sheets = [next(s for s in w if s.title.casefold() == nome.casefold()) for nome in FOLHAS]
+    grupos=[]
+    for s, inicio in zip(sheets,(9,8)):
+        for j,(crit,_) in enumerate(CRITERIOS_ADORA):
+            coluna = inicio + 3*j
+            esperado = crit.split()[-1]
+            cab = str(s.cell(2,coluna).value or '').strip()
+            match = re.match(r'^(?:Criterion\s+|Critério\s+)?(\d+)\s*\.\s*(\d+)(?=\s|[.:;–—-]|$)', cab, re.IGNORECASE)
+            if not match or '.'.join(match.groups()) != esperado:
+                raise ValueError(f'Cabeçalho inesperado: {s.title}, {crit}, célula {s.cell(2,coluna).coordinate}. Encontrado: {cab!r}. Selecione o Excel original, não um ficheiro de resultados.')
+            for k, termo in ((1,'import'),(2,'dific')):
+                h = str(s.cell(3,coluna+k).value or '').casefold()
+                if termo not in h and not (k == 2 and 'difficult' in h):
+                    raise ValueError(f'Coluna inesperada: {s.title}, {s.cell(3,coluna+k).coordinate}: {h!r}')
+        a=np.array([[s.cell(r,c).value for c in range(1,inicio+93)] for r in range(4,184)],dtype=float)
+        if not np.isfinite(a).all(): raise ValueError('Existem valores omissos ou inválidos nas linhas 4–183.')
+        for j in range(31):
+            for k,lim in enumerate((6,3,3)):
+                if not np.isin(a[:,inicio-1+3*j+k],range(1,lim+1)).all(): raise ValueError(f'Código inválido: {s.title}, critério {j+1}.')
+        grupos.append(a)
+    a,b=grupos
+    def freq(x,k):
+        n=int(np.sum(x==k)); return f'{n} ({100*n/len(x):.1f}%)'
+    def ms(x): return f'{np.mean(x):.2f} ({np.std(x,ddof=1):.2f})'
+    def pair(c,d,k,l=None): return freq(a[:,c],k),freq(b[:,d],k if l is None else l)
+    vals=[pair(1,1,2),pair(1,1,1),(ms(a[:,0]),ms(b[:,0])),(ms(a[:,3]),ms(b[:,3])),(ms(a[:,6]),'—'),pair(2,2,1,2),pair(2,2,2,1)]
+    vals += [pair(7,6,k) for k in (1,2,3)]
+    vals += [pair(4,4,k) for k in range(1,8)]
+    vals += [('—',freq(b[:,4],8)),pair(4,4,8,9),(freq(a[:,4],9),'—')]
+    vals += [(freq(a[:,5],k),'—') for k in range(1,10)] + [('Not available','—')]+[('—',freq(b[:,5],k)) for k in range(1,8)]
+    doc=Document(); sec=doc.sections[0]; sec.top_margin=Cm(1.5);sec.bottom_margin=Cm(1.5)
+    doc.styles['Normal'].font.size=Pt(9)
+    book=Workbook(); ws=book.active;ws.title='Table 1'; detail=book.create_sheet('Table 2'); raw=book.create_sheet('Statistics'); agg=book.create_sheet('Summary')
+    header=['Characteristic','CNS (n = 180)','GCN (n = 180)']
+    def table(rows):
+        t=doc.add_table(rows=0,cols=3);t.style='Table Grid'
+        for i,row in enumerate(rows):
+            rr=t.add_row(); trpr=rr._tr.get_or_add_trPr();trpr.append(OxmlElement('w:cantSplit'))
+            for c,v in zip(rr.cells,row):
+                c.text=str(v)
+                if i==0:
+                    c.paragraphs[0].runs[0].bold=True
+        return t
+    doc.add_heading('Table 1. Sociodemographic and professional characteristics',0)
+    rows=[header]+[[l,*v] for l,v in zip(ROTULOS_ADORA,vals)];table(rows)
+    for row in rows: ws.append(row)
+    doc.add_paragraph('Values are n (%) unless indicated. — = not applicable. CNS practice code 9 is undefined; critical care specialty is not separately coded.')
+    detail.append(['Criterion','Description','Measure / category','CNS','GCN'])
+    raw.append(['Criterion','Dimension','CNS n','GCN n','CNS Mdn','CNS IQR','GCN Mdn','GCN IQR','U (CNS)','Z','p (two-sided)','r','p < 0.05'])
+    knowledge=['Know-why + know-how + know-how-to-be','Know-why + know-how','Know-why + know-how-to-be','Know-why','Know-how + know-how-to-be','Know-how']
+    for j,(crit,name) in enumerate(CRITERIOS_ADORA):
+        if j%2==0: doc.add_page_break()
+        doc.add_heading(crit+' — '+name,2)
+        rows=[['Measure / category',*header[1:]]]
+        for k,dim,cats in [(1,'Importance',['Extremely important','Important','Slightly important']),(2,'Difficulty',['Extreme difficulty','Moderate difficulty','Low difficulty'])]:
+            x=a[:,8+3*j+k];y=b[:,7+3*j+k]
+            for code,label in enumerate(cats,1): rows.append([dim+' — '+label,freq(x,code),freq(y,code)])
+            m1,m2=np.median(x),np.median(y);q1,q2=np.ptp(np.percentile(x,[25,75])),np.ptp(np.percentile(y,[25,75]))
+            rows.append([dim+' — Mdn (IQR)',f'{m1:g} ({q1:g})',f'{m2:g} ({q2:g})'])
+            res=mannwhitneyu(x,y,alternative='two-sided',method='asymptotic',use_continuity=True);u=float(res.statistic);p=float(res.pvalue)
+            delta=u-len(x)*len(y)/2;z=float(np.sign(delta)*norm.isf(p/2));r=abs(z)/np.sqrt(len(x)+len(y))
+            rows.append([dim+' — Mann–Whitney',f'U = {u:,.1f}; Z = {z:.2f}',f'p = {p:.3f}; r = {r:.3f}' if p>=.001 else f'p < 0.001; r = {r:.3f}'])
+            raw.append([crit,dim,len(x),len(y),float(m1),float(q1),float(m2),float(q2),u,z,p,r,p<.05])
+        for k,label in enumerate(knowledge,1): rows.append([label,freq(a[:,8+3*j],k),freq(b[:,7+3*j],k)])
+        table(rows)
+        for row in rows[1:]: detail.append([crit,name,*row])
+    agg.append(['Measure','CNS (%)','GCN (%)'])
+    for label,offset,codes in [('Highest importance',1,[1]),('Highest difficulty',2,[1]),('Know-why',0,[1,2,3,4]),('Know-how',0,[1,2,5,6]),('Know-how-to-be',0,[1,3,5]),('All three',0,[1])]:
+        agg.append([label,*[float(100*np.isin(g[:,start+offset:start+93:3],codes).mean()) for g,start in [(a,8),(b,7)]]])
+    agg.append(['Python',sys.version.split()[0]]);agg.append(['SciPy',scipy.__version__]);agg.append(['Note','Unadjusted p-values; knowledge percentages descriptive.'])
+    doc.add_paragraph('Notes: U for CNS; signed Z; r = |Z| / sqrt(N). Two-sided asymptotic tests with tie and continuity corrections; unadjusted p-values. Criterion labels are abbreviated. Verify repeated source wording in criteria 7.1–7.3.')
+    for s in book:
+        s.freeze_panes='B2';s.auto_filter.ref=s.dimensions
+        for cell in s[1]:cell.font=Font(bold=True,color='FFFFFF');cell.fill=PatternFill('solid',fgColor='24476A')
+        for col in s.columns:
+            letter=col[0].column_letter;s.column_dimensions[letter].width=min(65,max(15,max(len(str(c.value or '')) for c in col)+2))
+    dest=Path(destino)
+    doc.save(dest.with_suffix('.docx'))
+    # Publication tables: reuse the exact same calculated statistics.
+    doc=Document()
+    sec=doc.sections[0];sec.top_margin=Cm(1.7);sec.bottom_margin=Cm(1.7)
+    sec.left_margin=Cm(1.6);sec.right_margin=Cm(1.6)
+    doc.styles['Normal'].font.size=Pt(9)
+    def pubtable(rows):
+        t=doc.add_table(rows=0,cols=len(rows[0]));t.style='Table Grid'
+        for i,row in enumerate(rows):
+            rr=t.add_row();pr=rr._tr.get_or_add_trPr();pr.append(OxmlElement('w:cantSplit'))
+            if i==0: pr.append(OxmlElement('w:tblHeader'))
+            for cell,v in zip(rr.cells,row):
+                cell.text=str(v)
+                if i==0:
+                    for run in cell.paragraphs[0].runs:run.bold=True
+        return t
+    def export_sheet(name,rows):
+        sh=book.create_sheet(name)
+        for row in rows:sh.append(row)
+        sh.freeze_panes='B2';sh.auto_filter.ref=sh.dimensions
+        for cell in sh[1]:cell.font=Font(bold=True,color='FFFFFF');cell.fill=PatternFill('solid',fgColor='24476A')
+        for col in sh.columns:sh.column_dimensions[col[0].column_letter].width=min(65,max(13,max(len(str(c.value or '')) for c in col)+2))
+    def mi(x):return f'{np.median(x):g} ({np.ptp(np.percentile(x,[25,75])):g})'
+    groups=[('Sociodemographic characteristics',0,3),('Professional characteristics',3,5),('Academic qualifications',5,7),('Previous disaster-related exposure',7,10),('Clinical practice settings',10,20),('Clinical specialization — CNS',20,30),('Additional differentiated competencies — GCN',30,37)]
+    t1=[header]
+    for label,lo,hi in groups:
+        t1.append([label,'',''])
+        for i in range(lo,hi):
+            t1.append([ROTULOS_ADORA[i],*vals[i]])
+            if i==2:t1.append(['Age, Mdn (IQR)',mi(a[:,0]),mi(b[:,0])])
+    doc.add_heading('Table 1. Sociodemographic and professional characteristics',1);pubtable(t1)
+    doc.add_paragraph('Values are n (%) unless indicated. — = not applicable or no equivalent source category. CNS practice code 9 is undefined; critical care specialty is not separately coded.')
+    export_sheet('Publication Table 1',t1)
+    doc.add_page_break();doc.add_heading('Table 2. Perceived importance and difficulty',1)
+    t2=[['Criterion','Dimension','CNS Mdn (IQR)','GCN Mdn (IQR)','U (CNS)','Z','p','r']]
+    stats=list(raw.values)[1:]
+    for crit,dim,n1,n2,m1,q1,m2,q2,u,z,pv,r,sig in stats:
+        t2.append([crit.replace('Criterion ',''),dim,f'{m1:g} ({q1:g})',f'{m2:g} ({q2:g})',f'{u:g}',f'{z:.2f}',f'{pv:.3f}' if pv>=.001 else '< 0.001',f'{r:.3f}'])
+    pubtable(t2);export_sheet('Publication Table 2',t2)
+    doc.add_paragraph('Two-sided Mann–Whitney U; U refers to CNS. Signed Z with tie and continuity corrections; r = |Z| / sqrt(N). Unadjusted p-values; 1 = highest level, 3 = lowest level.')
+    doc.add_page_break();doc.add_heading('Table 3. Procedural knowledge requirements',1)
+    t3=[['Knowledge dimension','CNS n (%)','GCN n (%)']]
+    for label,codes in [('Know-why',[1,2,3,4]),('Know-how',[1,2,5,6]),('Know-how-to-be',[1,3,5]),('All three',[1])]:
+        cells=[]
+        for g,start in [(a,8),(b,7)]:
+            arr=g[:,start:start+93:3];n=int(np.isin(arr,codes).sum());cells.append(f'{n} ({100*n/arr.size:.1f}%)')
+        t3.append([label,*cells])
+    pubtable(t3);export_sheet('Publication Table 3',t3)
+    doc.add_paragraph('Denominator: 5,580 competency-level responses per group. Categories overlap; percentages are descriptive and do not represent unique participants.')
+    details=list(detail.values)[1:]
+    for title,shname,select in [('Supplementary Table S1. Importance and difficulty frequencies','Supplement S1',lambda v: v.startswith(('Importance —','Difficulty —')) and 'Mdn' not in v and 'Mann' not in v),('Supplementary Table S2. Procedural knowledge combinations','Supplement S2',lambda v:v in knowledge)]:
+        doc.add_page_break();doc.add_heading(title,1)
+        rr=[['Criterion','Category','CNS n (%)','GCN n (%)']]+[[c.replace('Criterion ',''),v,x,y] for c,name,v,x,y in details if select(v)]
+        pubtable(rr);export_sheet(shname,rr)
+    doc.add_paragraph('Criterion descriptions are abbreviated in the detailed report. Confirm repeated source wording for criteria 7.1–7.3.')
+    doc.add_page_break();doc.add_heading('Results — summary for manuscript',1)
+    summary=dict((row[0],row[1:]) for row in list(agg.values)[1:] if row[0] in ('Highest importance','Highest difficulty'))
+    for dim,key in [('Importance','Highest importance'),('Difficulty','Highest difficulty')]:
+        subset=[v for v in stats if v[1]==dim];count=sum(v[-1] for v in subset);largest=max(subset,key=lambda v:v[-2]);x,y=summary[key]
+        doc.add_paragraph(f'Across the 31 criteria, the highest {dim.lower()} category accounted for {x:.1f}% of CNS responses and {y:.1f}% of GCN responses. Unadjusted between-group differences were significant in {count} of 31 criteria ({100*count/31:.1f}%). The largest effect was observed for {largest[0]} (U = {largest[8]:g}, Z = {largest[9]:.2f}, p {"< 0.001" if largest[10]<.001 else "= "+format(largest[10],".3f")}, r = {largest[11]:.3f}).')
+    doc.add_paragraph('Procedural knowledge selections (CNS versus GCN): '+ '; '.join(f'{v[0]}: {v[1]} versus {v[2]}' for v in t3[1:])+'. These are competency-level descriptive frequencies.')
+    doc.add_paragraph(f'Python {sys.version.split()[0]}; SciPy {scipy.__version__}. No multiplicity or confounder adjustment.')
+    publication=dest.with_name(dest.stem+'_Publicacao.docx');doc.save(publication)
+    book.save(dest.with_suffix('.xlsx'))
+    return dest.with_suffix('.docx'),publication,dest.with_suffix('.xlsx')
+
+
+def dialogo_adora(root):
+    from tkinter import filedialog,messagebox
+    origem=filedialog.askopenfilename(parent=root,title='Selecionar Excel original ADORA',filetypes=[('Excel','*.xlsx')])
+    if not origem:return
+    destino=filedialog.asksaveasfilename(parent=root,defaultextension='.docx',initialfile='Relatorio_ADORA.docx',filetypes=[('Word','*.docx')])
+    if not destino:return
+    try:
+        paths=gerar_tabelas_adora(origem,destino);messagebox.showinfo('Concluído','Ficheiros criados:\n'+'\n'.join(map(str,paths)),parent=root)
+    except Exception as e:messagebox.showerror('Erro ADORA',str(e),parent=root)
 
 if __name__ == '__main__':
     interface()
