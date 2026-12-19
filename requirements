@@ -1,0 +1,8 @@
+pandas
+numpy
+scipy
+openpyxl
+matplotlib
+pillow
+xlsxwriter
+python-docx
