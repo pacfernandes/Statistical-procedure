@@ -2,15 +2,21 @@
 """
 ADORA Statistical Analysis and Reporting Tool
 
-Author: Pedro Fernandes, PhD
+Author: Pedro Alexandre Clemente Fernandes, PhD
 Version: 9.0.0
-Year: 2026
 
-Purpose:
-Statistical analysis and automated scientific reporting
-for the ADORA disaster nursing competency study.
+Copyright (C) 2026 Pedro Alexandre Clemente Fernandes
+All rights reserved.
 
-Developed for scientific research and reproducibility.
+License: Restricted Scientific Research Software License
+SPDX-License-Identifier: LicenseRef-Restricted-Scientific-Research
+
+Authorized non-commercial scientific research use only.
+
+Unauthorised redistribution, modification and commercial
+use are prohibited, except as permitted by applicable law.
+
+See LICENSE for the complete licensing terms.
 """
 from __future__ import annotations
 
