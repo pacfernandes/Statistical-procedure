@@ -1,9 +1,16 @@
 #!/usr/bin/env python3
-"""Comparação simples de duas folhas Excel — executar com F5 no Spyder.
-Instalar: python -m pip install pandas numpy scipy openpyxl matplotlib pillow xlsxwriter
-Os cálculos estão nas funções resumo(), mann_whitney() e analisar().
+"""
+ADORA Statistical Analysis and Reporting Tool
 
-Autor: Pedro Fernandes
+Author: Pedro Fernandes, PhD
+Version: 9.0.0
+Year: 2026
+
+Purpose:
+Statistical analysis and automated scientific reporting
+for the ADORA disaster nursing competency study.
+
+Developed for scientific research and reproducibility.
 """
 from __future__ import annotations
 
