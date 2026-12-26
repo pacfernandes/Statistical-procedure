@@ -103,6 +103,21 @@ The software supports statistical interpretation but does not replace scientific
 - Questionnaire items must be appropriately coded before analysis.
 - Automated item diagnostics should not be used as automatic criteria for item deletion.
 
+## Example Dataset
+
+A synthetic questionnaire dataset is provided in
+the `examples/` directory to demonstrate the
+software's statistical and psychometric capabilities.
+
+The dataset contains artificially generated responses
+from two independent groups and does not include
+real participant data.
+
+Original research datasets are not publicly
+distributed in order to protect participant
+confidentiality and comply with ethical and
+data protection requirements.
+
 ## 6. Scientific Reproducibility
 
 The software aims to promote transparent and reproducible statistical workflows through explicit computational procedures, documented statistical methods, numerical results, graphical outputs, and explanatory reports.
