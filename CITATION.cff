@@ -1,0 +1,18 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as indicated below."
+title: "Psychometric Reliability Analyzer"
+type: software
+authors:
+  - family-names: "Fernandes"
+    given-names: "Pedro Alexandre Clemente"
+    orcid: "https://orcid.org/0000-0002-6026-4687"
+version: "4.0.0"
+date-released: 2026-12-26
+keywords:
+  - Psychometrics
+  - Cronbach's Alpha
+  - McDonald's Omega
+  - Reliability Analysis
+  - Factor Analysis
+  - Statistics
+  - Python
