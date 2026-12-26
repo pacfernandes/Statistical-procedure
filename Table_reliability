@@ -1,0 +1,1844 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+""" Autor: Pedro A.C. Fernandes
+Fiabilidade do questionário referenteaos dois grupos 
+Executar: python fiabilidade_questionario_ADORA_v4.py ou F5 no Spyder.
+Dependências: numpy pandas scipy openpyxl matplotlib; interface gráfica tkinter.
+"""
+from __future__ import annotations
+from pathlib import Path
+import datetime as dt
+import os
+import re
+import tempfile
+import unicodedata
+import numpy as np
+import pandas as pd
+from scipy.optimize import least_squares
+from openpyxl.styles import Alignment, Font, PatternFill
+from openpyxl.utils import get_column_letter
+
+VERSAO = '4.0 — Fiabilidade e interpretação dos itens'
+SEM_GRUPO = '— Sem segundo grupo —'
+REPLICACOES = 2000
+
+def preparar_matriz(df, colunas, inversos=(), minimo=None, maximo=None):
+    """Converte apenas os itens selecionados, sem perder a identidade das linhas."""
+    if len(colunas) < 2 or len(set(colunas)) != len(colunas):
+        raise ValueError('Cada dimensão deve conter pelo menos dois itens distintos.')
+    if any(c not in df.columns for c in colunas):
+        raise ValueError('Há colunas que não pertencem à folha carregada.')
+    if any(not isinstance(i, (int, np.integer)) or i < 1 or i > len(colunas) for i in inversos):
+        raise ValueError('As posições dos itens inversos têm de estar entre 1 e k.')
+    if inversos and (minimo is None or maximo is None or not np.isfinite([minimo, maximo]).all() or minimo >= maximo):
+        raise ValueError('Indique os limites teóricos válidos da escala para inverter itens.')
+    matriz = np.full((len(df), len(colunas)), np.nan, dtype=float)
+    for j, c in enumerate(colunas):
+        serie = df[c].map(lambda v: v.strip() if isinstance(v, str) else v)
+        vazia = serie.isna() | serie.eq('')
+        preenchidos = serie[~vazia]
+        if preenchidos.map(lambda v: isinstance(v, (bool, np.bool_, dt.date, dt.time, dt.timedelta, pd.Timestamp, pd.Timedelta, np.datetime64))).any():
+            raise ValueError(f'«{c}» contém datas, tempos ou valores booleanos; codifique os itens numericamente.')
+        valores = pd.to_numeric(preenchidos.map(lambda v: v.replace(',', '.') if isinstance(v, str) else v), errors='coerce')
+        if not np.isfinite(valores.to_numpy(dtype=float)).all():
+            raise ValueError(f'«{c}» tem respostas não numéricas ou infinitas. Corrija a codificação no Excel; não são tratadas como omissos.')
+        matriz[~vazia.to_numpy(), j] = valores.to_numpy(dtype=float)
+    if inversos:
+        validos = matriz[np.isfinite(matriz)]
+        if np.any((validos < minimo) | (validos > maximo)):
+            raise ValueError('Existem respostas fora dos limites teóricos indicados.')
+        for i in set(inversos):
+            matriz[:, i - 1] = minimo + maximo - matriz[:, i - 1]
+    return matriz
+
+
+def alfa_cronbach(x):
+    """Alfa não padronizado, calculado para a soma dos itens."""
+    x = np.asarray(x, dtype=float)
+    if x.ndim != 2 or x.shape[0] < 2 or x.shape[1] < 2 or not np.isfinite(x).all():
+        return np.nan
+    k = x.shape[1]
+    v = np.var(x.sum(axis=1), ddof=1)
+    if v <= 0 or not np.isfinite(v):
+        return np.nan
+    return float(k/(k-1) * (1 - np.var(x, axis=0, ddof=1).sum()/v))
+
+
+def alfa_padronizado(x):
+    if x.shape[0] < 2 or x.shape[1] < 2 or np.any(np.std(x, axis=0, ddof=1) == 0):
+        return np.nan
+    return alfa_cronbach((x-x.mean(axis=0))/x.std(axis=0, ddof=1))
+
+
+def ic_alfa(x, replicacoes=2000, seed=2027):
+    """Bootstrap percentil de 95% por participante, mantendo os itens juntos."""
+    if not replicacoes or not np.isfinite(alfa_cronbach(x)) or len(x) < 3:
+        return np.nan, np.nan, 0
+    rng = np.random.default_rng(seed)
+    amostras = []
+    # Pequenos lotes limitam a memória em questionários grandes.
+    tamanho = max(1, min(64, 250000 // (x.shape[0]*x.shape[1])))
+    k = x.shape[1]
+    for inicio in range(0, replicacoes, tamanho):
+        idx = rng.integers(0, len(x), size=(min(tamanho, replicacoes-inicio), len(x)))
+        z = x[idx]
+        v = z.sum(axis=2).var(axis=1, ddof=1)
+        vi = z.var(axis=1, ddof=1).sum(axis=1)
+        with np.errstate(divide='ignore', invalid='ignore'):
+            a = k/(k-1)*(1-vi/v)
+        amostras.extend(a[np.isfinite(a)])
+    n = len(amostras)
+    if n < max(100, 0.90*replicacoes):
+        return np.nan, np.nan, n
+    lo, hi = np.quantile(amostras, [.025,.975])
+    return float(lo), float(hi), n
+
+
+def omega_mcdonald(x):
+    """Ómega total da soma original, modelo unifatorial congenérico.
+
+    Ajusta r_ij = lambda_i*lambda_j por mínimos quadrados não ponderados
+    fora da diagonal da matriz de correlações (resíduos mínimos).
+    Depois transforma cargas e variâncias únicas para a métrica original.
+    Não pressupõe tau-equivalência; pressupõe um fator e erros não correlacionados.
+    """
+    n,k = x.shape
+    indisponivel = (np.nan, np.nan, None)
+    if k < 3 or n < 3:
+        return (*indisponivel, 'Ómega não estimado: requer pelo menos 3 itens e 3 participantes completos.')
+    sd = x.std(axis=0, ddof=1)
+    if np.any(sd <= 0):
+        return (*indisponivel, 'Ómega não estimado: existem itens com variância nula.')
+    r = np.corrcoef(x, rowvar=False)
+    i,j = np.triu_indices(k,1)
+    y = r[i,j]
+    autovalores, autovetores = np.linalg.eigh(r)
+    inicial = np.clip(autovetores[:,-1]*np.sqrt(max(0,autovalores[-1]-1)), -.9,.9)
+    def residuos(l):
+        return l[i]*l[j]-y
+    def jac(l):
+        J = np.zeros((len(i), k))
+        idx = np.arange(len(i))
+        J[idx,i] = l[j]
+        J[idx,j] = l[i]
+        return J
+    # Multistart determinístico para reduzir sensibilidade a mínimos locais.
+    rng = np.random.default_rng(907)
+    solucoes = []
+    for start in [inicial, np.full(k,.5), rng.uniform(-.6,.6,k), rng.uniform(-.6,.6,k)]:
+        try:
+            fit = least_squares(residuos, start, jac=jac, bounds=(-.9999,.9999), max_nfev=300)
+            if fit.success and np.isfinite(fit.cost):
+                solucoes.append(fit)
+        except (ValueError, FloatingPointError, np.linalg.LinAlgError):
+            continue
+    if not solucoes:
+        return (*indisponivel, 'Ómega não estimado: ajuste unifatorial não convergiu.')
+    fit = min(solucoes, key=lambda a:a.cost)
+    l = fit.x.copy()
+    if l[np.argmax(np.abs(l))] < 0: l = -l
+    cargas = l*sd
+    erro = (1-l*l)*sd*sd
+    denom = cargas.sum()**2 + erro.sum()
+    omega = float(cargas.sum()**2/denom) if denom>0 else np.nan
+    rmsr = float(np.sqrt(np.mean(residuos(l)**2)))
+    avisos = ['Estimativa unifatorial por mínimos quadrados; confirmar estrutura fatorial.']
+    if k == 3: avisos.append('Modelo de três itens: ajuste não permite confirmar unidimensionalidade.')
+    if n <= k: avisos.append('N ≤ número de itens: estimativa potencialmente instável.')
+    if np.any(np.abs(l) > .995): avisos.append('Carga próxima do limite; possível solução de fronteira.')
+    if np.any(l < -.1): avisos.append('Cargas de sinais opostos: verificar itens inversos e dimensionalidade.')
+    if rmsr > .08: avisos.append('Resíduos elevados (RMSR > 0,08, indicador exploratório).')
+    if np.max(np.abs(l)) < .1: avisos.append('Cargas muito baixas; modelo sem fator comum relevante.')
+    return omega, rmsr, l, ' '.join(avisos)
+
+
+def rotulo_curto(rotulo, posicao):
+    m=re.match(r'^\[[^]]+\]\s*(\d+\.\d+)(?!\d)',str(rotulo))
+    return m.group(1) if m else f'I{posicao}'
+
+
+def relacao_itens(x, rotulos):
+    """Pearson entre pares de itens nos mesmos casos completos da escala.
+    Correlações de itens constantes não são zeros: ficam indefinidas.
+    """
+    n,k=x.shape
+    matriz=np.full((k,k),np.nan)
+    if n>=2:
+        idx=np.flatnonzero(np.std(x,axis=0,ddof=1)>0)
+        if len(idx)>=2:matriz[np.ix_(idx,idx)]=np.clip(np.corrcoef(x[:,idx],rowvar=False),-1,1)
+    np.fill_diagonal(matriz,np.nan)
+    i,j=np.triu_indices(k,1)
+    valores=matriz[i,j];ok=np.isfinite(valores);v=valores[ok]
+    ids=[rotulo_curto(c,p+1) for p,c in enumerate(rotulos)]
+    def extremo(menor):
+        if not len(v):return '—'
+        e=np.flatnonzero(ok)[np.argmin(v) if menor else np.argmax(v)]
+        return f'{ids[i[e]]} / {ids[j[e]]}'
+    info={'Pares possíveis':len(valores),'Pares com r definido':len(v),
+          'Pares indefinidos':len(valores)-len(v),'r médio entre itens':float(v.mean()) if len(v) else np.nan,
+          'r mínimo entre itens':float(v.min()) if len(v) else np.nan,'r máximo entre itens':float(v.max()) if len(v) else np.nan,
+          'Pares negativos':int(np.sum(v< -1e-12)),'Pares positivos':int(np.sum(v>1e-12)),
+          'Pares nulos (|r| ≤ 1e-12)':int(np.sum(np.abs(v)<=1e-12)),
+          'Par com r mínimo':extremo(True),'Par com r máximo':extremo(False)}
+    return matriz,info,ids
+
+
+def estado_item(cor,delta,sd):
+    # Categorias mutuamente exclusivas: indefinido tem precedência.
+    if not np.isfinite(cor):return 'Indefinido'
+    if cor<.30 or (np.isfinite(delta) and delta>1e-10) or sd==0:return 'A rever'
+    return 'Sem alerta'
+
+
+def analise_escala(matriz, nome, grupo, rotulos, inversos=(), replicacoes=2000, seed=2027):
+    """Casos completos por escala, nunca omissão separada por item."""
+    ok = np.isfinite(matriz).all(axis=1)
+    x = matriz[ok]
+    n,k = x.shape
+    matriz_r,info_r,ids=relacao_itens(x,rotulos)
+    a = alfa_cronbach(x)
+    variaveis = x.std(axis=0,ddof=1)>0 if n>=2 else np.zeros(k,dtype=bool)
+    z=x[:,variaveis]
+    ap=alfa_padronizado(z)
+    lo,hi,b=bootstrap_alfa(x,replicacoes,seed)
+    o,rmsr,l,nota_omega=omega_unifatorial(z)
+    cargas=np.full(k,np.nan)
+    if l is not None:cargas[variaveis]=l
+    if not variaveis.all():nota_omega+=' Itens constantes excluídos do ómega e alfa padronizado, mantidos no alfa clássico.'
+    avisos = []
+    if n < 2: avisos.append('Menos de 2 respostas completas; α não definido.')
+    if n < len(matriz): avisos.append('Casos incompletos excluídos apenas nesta dimensão.')
+    if n < 30: avisos.append('Amostra de casos completos pequena; interpretar com prudência.')
+    if n >= 2 and np.any(x.std(axis=0,ddof=1)==0): avisos.append('Existe pelo menos um item constante.')
+    if not np.isfinite(a): avisos.append('α não definido (variância do total nula ou dados insuficientes).')
+    elif a < 0: avisos.append('α negativo: verificar codificação, itens reversos e covariâncias.')
+    elif a < .70: avisos.append('α abaixo de 0,70: examinar itens e construto; não é um critério universal.')
+    elif a >= .95: avisos.append('α muito elevado: investigar eventual redundância entre itens.')
+    else: avisos.append('α ≥ 0,70 (referência exploratória, não prova validade nem unidimensionalidade).')
+    if replicacoes and not np.isfinite(lo): avisos.append('IC de α indisponível: replicações válidas insuficientes ou α não definido.')
+    avisos.append(nota_omega)
+    resumo = {'Dimensão':nome,'Grupo':grupo,'Itens (k)':k,'N total':len(matriz),'N completos':n,
+              'N excluídos':len(matriz)-n,'Alfa de Cronbach':a,'Alfa padronizado':ap,
+              'IC95% alfa — inferior':lo,'IC95% alfa — superior':hi,'Bootstrap solicitadas':replicacoes,
+              'Bootstrap válidas':b,'Ómega total (unifatorial)':o,'RMSR fator':rmsr,**info_r,'Observações':' '.join(avisos)}
+    itens = []
+    for j in range(k):
+        v = x[:,j]
+        restantes = np.delete(x,j,axis=1)
+        total_sem = restantes.sum(axis=1)
+        sd = np.std(v,ddof=1) if n>=2 else np.nan
+        sd_total = np.std(total_sem,ddof=1) if n>=2 else np.nan
+        cor = float(np.corrcoef(v,total_sem)[0,1]) if sd>0 and sd_total>0 else np.nan
+        sem = alfa_cronbach(restantes)
+        observacoes = []
+        if np.isfinite(cor) and cor<0: observacoes.append('Correlação negativa; verificar direção e construto.')
+        elif np.isfinite(cor) and cor<.30: observacoes.append('Correlação item-total < 0,30 (referência exploratória).')
+        if sd == 0: observacoes.append('Item constante: sem variabilidade; não é possível calcular a correlação item-total.')
+        elif not np.isfinite(cor):observacoes.append('Correlação item-total não definida (casos insuficientes ou variância do restante total nula).')
+        if np.isfinite(sem) and np.isfinite(a) and sem-a>1e-10: observacoes.append('α aumenta sem o item; não implica eliminação automática.')
+        delta=sem-a if np.isfinite(sem) and np.isfinite(a) else np.nan
+        estado=estado_item(cor,delta,sd)
+        r_j=matriz_r[j,np.isfinite(matriz_r[j])]
+        if estado=='Sem alerta':observacoes.append('Sem sinal de alerta pelos critérios utilizados; não equivale a validação do item.')
+        itens.append({'Dimensão':nome,'Grupo':grupo,'Posição':j+1,'Código do item':ids[j],'Item':rotulos[j],'Estado':estado,'Invertido':'Sim' if j+1 in inversos else 'Não',
+                      'N válidos item (antes da exclusão)':int(np.isfinite(matriz[:,j]).sum()),
+                      'N omissos item':int(np.isnan(matriz[:,j]).sum()),'N completos da escala':n,
+                      'Média':float(v.mean()) if n else np.nan,'DP amostral':sd,'Correlação item-total corrigida':cor,
+                      'r médio com outros itens':float(r_j.mean()) if len(r_j) else np.nan,'N pares válidos do item':len(r_j),
+                      'Alfa sem o item':sem,'Variação de alfa':sem-a if np.isfinite(sem) and np.isfinite(a) else np.nan,
+                      'Carga fatorial padronizada':cargas[j] if cargas is not None else np.nan,'Observações':' '.join(observacoes)})
+    for estado in ('Sem alerta','A rever','Indefinido'):resumo[estado]=sum(i['Estado']==estado for i in itens)
+    return resumo,itens
+
+
+METODO = [
+    ('Alfa de Cronbach', 'k/(k−1) × (1 − soma das variâncias dos itens / variância da soma); usa covariâncias originais. Valores negativos são mantidos. Não mede validade nem demonstra unidimensionalidade.'),
+    ('Alfa padronizado', 'Alfa de itens normalizados usando desvio-padrão amostral, excluindo os itens constantes.'),
+    ('IC 95% do alfa', 'Bootstrap percentil, reamostrando participantes completos dentro da dimensão e grupo. Semente 2027 na seleção genérica; sementes da versão ADORA anterior para as escalas globais. IC omitido se menos de 95% das replicações forem válidas ou menos de 100; sem IC quando N < 3.'),
+    ('Ómega total', 'Estimativa da fiabilidade da soma original no modelo unifatorial congenérico (erros não correlacionados), por resíduos mínimos não ponderados das correlações de Pearson. As cargas e unicidades são transformadas para a métrica original. Sem IC de ómega.'),
+    ('RMSR', 'Raiz da média dos resíduos quadráticos fora da diagonal da matriz de correlações. Indicador exploratório de ajuste, não prova de dimensionalidade.'),
+    ('Correlação item-total corrigida', 'Pearson entre cada item e a soma dos restantes, nos mesmos participantes completos.'),
+    ('Correlações entre itens', 'Pearson entre todos os pares distintos, usando os casos completos da escala. Pares associados a itens constantes ou com dados insuficientes ficam indefinidos; valores com |r| ≤ 10⁻¹² são considerados nulos na contagem. A média não inclui pares indefinidos.'),
+    ('Classificação dos itens', 'Indefinido: r item-total não calculável; A rever: r calculável e inferior a 0,30, ou alfa aumenta sem o item; Sem alerta: restantes itens. Categorias exclusivas, critérios exploratórios. Não constituem validação nem instrução para eliminar itens.'),
+    ('Alfa sem item', 'Recalcula α sem o item, mantendo a mesma amostra de casos completos; não definido se restar só um item.'),
+    ('Omissos', 'Exclusão por caso completo dentro de cada dimensão e grupo. As contagens de omissos por item são anteriores à exclusão. Sem imputação. Respostas preenchidas não numéricas causam um erro.'),
+    ('Itens inversos', 'Esta versão simples não aplica inversões automáticas. Recodifique previamente os itens negativos na mesma direção.'),
+    ('Amostra global', 'União de participantes dos dois grupos depois de alinhar os itens. Não é média dos coeficientes dos grupos; interpretar com cautela em grupos heterogéneos.'),
+    ('Itens ordinais', 'Coeficientes baseados em covariâncias/correlações de Pearson observadas. Não são alfa ordinal nem ómega policórico; para escalas com poucas categorias ou forte assimetria, considerar análise fatorial ordinal.'),
+    ('Seleção de dimensões', 'Incluir apenas itens que avaliem o mesmo construto. Não incluir idade, género, códigos nominais ou combinações de saberes como se fossem itens de uma escala.'),
+    ('Referências interpretativas', '0,70 para alfa e 0,30 para correlação item-total são referências exploratórias, não regras universais; não eliminar itens apenas para aumentar alfa.'),
+]
+
+
+def exportar_excel(destino, resultados, itens, mapa, origem='', configuracao=''):
+    destino = Path(destino)
+    if destino.suffix.lower() != '.xlsx': raise ValueError('O ficheiro deve ter extensão .xlsx.')
+    if origem and destino.resolve() == Path(origem).resolve(): raise ValueError('Não substitua o Excel original.')
+    metodo = pd.DataFrame([('Versão',VERSAO),('Origem',Path(origem).name if origem else ''),('Configuração',configuracao),*METODO],columns=['Elemento','Descrição'])
+    fd,tmp = tempfile.mkstemp(suffix='.xlsx',dir=destino.parent); os.close(fd)
+    try:
+        _,interpretacao=resumo_visual(resultados,itens)
+        explicacao=pd.DataFrame({'Interpretação':interpretacao.split('\n\n')})
+        with pd.ExcelWriter(tmp,engine='openpyxl') as w:
+            for nome,df in [('Fiabilidade',resultados),('Análise de itens',itens),('Interpretação',explicacao),('Mapa de itens',mapa),('Metodologia',metodo)]:
+                df.to_excel(w,sheet_name=nome,index=False,na_rep='Não definido')
+                ws=w.sheets[nome]
+                ws.freeze_panes='C2' if nome in ('Fiabilidade','Análise de itens') else 'A2'
+                ws.auto_filter.ref=ws.dimensions
+                ws.row_dimensions[1].height=45
+                for c in ws[1]:
+                    c.fill=PatternFill('solid',fgColor='183D55');c.font=Font(color='FFFFFF',bold=True);c.alignment=Alignment(wrap_text=True,vertical='center')
+                for j,col in enumerate(df.columns,1):
+                    largura=24
+                    if col in ('Observações','Descrição','Interpretação'): largura=110
+                    elif col in ('Item','Item grupo 1','Item grupo 2'): largura=60
+                    elif col in ('Dimensão','Grupo','Elemento'): largura=30
+                    ws.column_dimensions[get_column_letter(j)].width=largura
+                    for cel in list(ws.columns)[j-1][1:]:
+                        # Impede interpretação de texto de cabeçalhos como fórmulas.
+                        if cel.data_type=='f': cel.data_type='s'
+                        cel.alignment=Alignment(wrap_text=True,vertical='top')
+                        if isinstance(cel.value,float): cel.number_format='0.0000'
+                if nome in ('Fiabilidade','Metodologia'):
+                    for row in range(2,ws.max_row+1):ws.row_dimensions[row].height=78 if nome=='Fiabilidade' else 54
+                elif nome=='Interpretação':
+                    for row in range(2,ws.max_row+1):ws.row_dimensions[row].height=min(390,max(32,18*(len(str(ws.cell(row,1).value or ''))//95+str(ws.cell(row,1).value or '').count('\n')+2)))
+                elif nome=='Análise de itens':
+                    for row in range(2,ws.max_row+1):ws.row_dimensions[row].height=45
+        os.replace(tmp,destino)
+    finally:
+        if os.path.exists(tmp):os.unlink(tmp)
+
+
+def normalizar(s):
+    return ''.join(c for c in unicodedata.normalize('NFKD',str(s).lower()) if not unicodedata.combining(c))
+
+
+
+
+def tipo_item(texto):
+    n=normalizar(texto)
+    if re.search(r'\bimportancia\b|\bimportance\b|\bimportant\b',n): return 'Importância'
+    if re.search(r'\bdificuldade\b|\bdifficulty\b|\bdifficult\b',n): return 'Dificuldade'
+    return ''
+
+
+def ler_folha(ficheiro, folha, cabecalho=None):
+    """Cabeçalho 1 por defeito, ou descoberta da linha de dimensões ADORA.
+
+    Conserva as letras das colunas e distingue títulos repetidos. Nos ficheiros
+    ADORA de três cabeçalhos, usa também o título do critério da linha anterior.
+    """
+    bruto=pd.read_excel(ficheiro,sheet_name=folha,header=None,engine='openpyxl',keep_default_na=False)
+    bruto=bruto.replace(r'^\s*$',np.nan,regex=True)
+    # O original ADORA inclui legendas e estatísticas após as respostas.
+    # Usa a identificação e validação rigorosas do programa científico anterior.
+    adora_grupo=None; mapa_adora=None
+    wb=load_workbook(ficheiro,read_only=True,data_only=True)
+    try:
+        linhas=list(wb[folha].values)
+        det=identificar_cabecalho(linhas)
+        if det is not None and (cabecalho is None or cabecalho==det[0]+1):
+            adora_grupo=ler_grupo(linhas,folha,det);cabecalho=det[0]+1
+            mapa_adora={c:(dim,identificar_item(linhas,det[0],c,dim)) for dim,cols in det[1].items() for c in cols}
+    finally:wb.close()
+    if cabecalho is None:
+        candidatos=[]
+        for i in range(min(5,len(bruto)-1)):
+            tipos=[tipo_item(v) for v in bruto.iloc[i]]
+            a,b=tipos.count('Importância'),tipos.count('Dificuldade')
+            if a>=2 and b>=2: candidatos.append((a+b,-i,i+1))
+        cabecalho=max(candidatos)[2] if candidatos else 1
+    if not 1<=cabecalho<len(bruto):raise ValueError(f'Cabeçalho inválido ou falta de respostas na folha «{folha}».')
+    base=bruto.iloc[cabecalho-1:].dropna(axis=1,how='all')
+    nomes=[];tipos={};ids={}
+    anterior=bruto.iloc[cabecalho-2].ffill() if cabecalho>1 else None
+    for pos,v in zip(base.columns,base.iloc[0]):
+        h=str(v).strip() if pd.notna(v) else 'Sem cabeçalho'
+        tipo=tipo_item(h)
+        if anterior is not None and tipo and pd.notna(anterior[pos]):
+            h=f'{str(anterior[pos]).strip()} — {h}'
+        nome=f'[{get_column_letter(pos+1)}] {h}'
+        if mapa_adora and pos in mapa_adora:
+            tipo,id_item=mapa_adora[pos];ids[nome]=id_item
+        nomes.append(nome);tipos[nome]=tipo
+    dados=(bruto.loc[[n-1 for n in adora_grupo.linhas_excel],base.columns].copy() if adora_grupo is not None else base.iloc[1:].copy());dados.columns=nomes
+    dados=dados.dropna(how='all').reset_index(drop=True)
+    if dados.empty:raise ValueError(f'A folha «{folha}» não contém respostas.')
+    dados.attrs['tipos']=tipos;dados.attrs['cabecalho']=cabecalho;dados.attrs['adora']=adora_grupo is not None;dados.attrs['ids_adora']=ids
+    return dados
+
+
+def selecionar_folhas(nomes):
+    if not nomes:raise ValueError('O ficheiro não contém folhas.')
+    def nome_grupo(n,i):
+        n=normalizar(n)
+        return bool(re.search(rf'\b(?:grupo|group)\s*{i}\b',n) or re.search(r'\bcns\b' if i==1 else r'\bgcn\b',n))
+    a=next((n for n in nomes if nome_grupo(n,1)),nomes[0])
+    restantes=[n for n in nomes if n!=a]
+    b=next((n for n in restantes if nome_grupo(n,2)),restantes[0] if restantes else SEM_GRUPO)
+    return (a,b)
+
+
+def tipos_selecao(grupo,colunas):
+    if grupo is None:return set()
+    return {grupo.attrs.get('tipos',{}).get(c,'') for c in colunas}
+
+
+def calcular_selecao(grupos, colunas, incluir_global=False, replicacoes=REPLICACOES):
+    """Calcula grupos independentemente. Uma seleção vazia ignora esse grupo."""
+    if not any(colunas):raise ValueError('Selecione pelo menos dois itens num grupo.')
+    blocos=[];mapa=[];res=[];itens=[]
+    for i,(g,cs) in enumerate(zip(grupos,colunas),1):
+        if not cs:continue
+        if g is None:raise ValueError(f'Grupo {i}: não existe uma folha carregada.')
+        if len(cs)<2:raise ValueError(f'Grupo {i}: selecione pelo menos dois itens ou limpe a seleção.')
+        categorias=tipos_selecao(g,cs)
+        ids=g.attrs.get('ids_adora',{})
+        if len(categorias)==1 and all(c in ids for c in cs):cs=tuple(sorted(cs,key=lambda c:tuple(map(int,ids[c].split('.')))))
+        dimensao=next(iter(categorias)) if len(categorias)==1 and '' not in categorias else 'Itens selecionados'
+        x=preparar_matriz(g,cs)
+        blocos.append((f'Grupo {i}',dimensao,x,tuple(cs)))
+        for j,c in enumerate(cs,1):mapa.append({'Grupo':f'Grupo {i}','Dimensão':dimensao,'Posição':j,'Item':c})
+    if incluir_global:
+        if len(blocos)!=2 or blocos[0][2].shape[1]!=blocos[1][2].shape[1]:
+            raise ValueError('Para a amostra global, selecione os mesmos itens em ambos os grupos, na mesma ordem.')
+        _,d1,x,c1=blocos[0];_,d2,y,c2=blocos[1]
+        if d1!=d2 and 'Itens selecionados' not in (d1,d2):raise ValueError('Não combine dimensões diferentes na amostra global.')
+        i1,i2=(g.attrs.get('ids_adora',{}) for g in grupos)
+        if i1 and i2 and all(c in i1 for c in c1) and all(c in i2 for c in c2) and [i1[c] for c in c1]!=[i2[c] for c in c2]:raise ValueError('Os critérios ADORA selecionados nos dois grupos não correspondem.')
+        blocos.append(('Global',d1 if d1==d2 else 'Itens selecionados',np.vstack((x,y)),tuple(f'{a} | {b}' for a,b in zip(c1,c2))))
+    for g,d,x,cs in blocos:
+        seed=2027
+        if d in ('Importância','Dificuldade') and len(cs)==31 and all(gg is None or gg.attrs.get('adora') for gg in grupos):
+            seed=20261223+{'Global':0,'Grupo 1':20,'Grupo 2':40}[g]+(10 if d=='Dificuldade' else 0)
+        r,i=analise_escala(x,d,g,cs,replicacoes=replicacoes,seed=seed)
+        if g=='Global':r['Observações']+=' A agregação pode ocultar diferenças entre os grupos.'
+        res.append(r);itens.extend(i)
+    return pd.DataFrame(res),pd.DataFrame(itens),pd.DataFrame(mapa)
+
+
+def fmt(v,casas=3):
+    return f'{v:.{casas}f}'.replace('.',',') if np.isfinite(v) else '—'
+
+
+def nivel_alfa(a):
+    if not np.isfinite(a):return 'não definido'
+    if a<0:return 'negativo'
+    if a<.60:return 'baixo'
+    if a<.70:return 'abaixo da referência de 0,70'
+    if a<.80:return 'aceitável segundo a referência convencional'
+    if a<.90:return 'bom segundo a referência convencional'
+    if a<.95:return 'elevado'
+    return 'muito elevado; verificar possível redundância'
+
+
+def conclusao_escala(a,o,lo,hi,rmsr):
+    valid_a=np.isfinite(a);valid_o=np.isfinite(o)
+    if valid_a and valid_o:
+        if a>=.70 and o>=.70:
+            t='O alfa e o ómega atingem 0,70, sugerindo consistência interna descritivamente aceitável'
+        elif a<.70 and o<.70:
+            t='O alfa e o ómega ficam abaixo de 0,70, sugerindo consistência interna insuficiente segundo essa referência'
+        else:
+            t='O alfa e o ómega divergem quanto à referência de 0,70; convém investigar a estrutura dos itens'
+        if abs(a-o)>=.10:t+='; a diferença absoluta entre os coeficientes é relevante para inspeção, não um teste estatístico'
+    elif valid_a:t=f'o alfa é {nivel_alfa(a)}, mas o ómega não pôde ser estimado'
+    elif valid_o:t='o ómega é estimável, mas falta um alfa definido; não é possível obter uma conclusão conjunta'
+    else:t='não há estimativas de fiabilidade definidas para concluir'
+    if np.isfinite(lo) and np.isfinite(hi):
+        if lo<.70<=hi:t+='; o IC do alfa abrange 0,70, pelo que a interpretação é incerta face a esta referência'
+        elif hi<.70:t+='; todo o IC do alfa fica abaixo de 0,70'
+        else:t+='; todo o IC do alfa atinge ou ultrapassa 0,70'
+    else:t+='; o IC do alfa está indisponível'
+    if valid_o and np.isfinite(rmsr) and rmsr>.08:t+='; os resíduos do modelo unifatorial exigem cautela com o ómega'
+    if (valid_a and a>=.95) or (valid_o and o>=.95):t+='; verificar redundância'
+    return t[0].upper()+t[1:]+'.'
+
+
+def resumo_visual(r,it):
+    """Informação compacta nos quatro cartões e interpretação conjunta no painel."""
+    cards=[[],[],[],[]];observacoes=[];conclusoes=[]
+    cards[3].append(f"{'Grupo':<8} {'S/alerta':>8} {'Rever':>5} {'Ind.':>4}")
+    for _,linha in r.iterrows():
+        g=linha['Grupo'];sub=it[it['Grupo']==g]
+        a=linha['Alfa de Cronbach'];o=linha['Ómega total (unifatorial)'];rmsr=linha['RMSR fator']
+        lo,hi=linha['IC95% alfa — inferior'],linha['IC95% alfa — superior']
+        cor=sub['Correlação item-total corrigida'];sem=sub['Variação de alfa'];defcorr=cor[np.isfinite(cor)]
+        contagens={estado:int((sub['Estado']==estado).sum()) for estado in ('Sem alerta','A rever','Indefinido')}
+        nok,ncheck,ndef=[contagens[e] for e in ('Sem alerta','A rever','Indefinido')]
+        cards[0].append(f'{g}: {fmt(a)}')
+        cards[1].append(f'{g}: {fmt(o)}')
+        cards[2].append(f'{g}: [{fmt(lo)}; {fmt(hi)}]' if np.isfinite(lo) and np.isfinite(hi) else f'{g}: —')
+        cards[3].append(f'{g:<8} {nok:>8} {ncheck:>5} {ndef:>4}')
+        observacoes.append(f"{g.upper()} — {linha['Dimensão']} | {linha['Itens (k)']} itens; {linha['N completos']}/{linha['N total']} participantes completos.\n"
+            f"Alfa = {fmt(a)} ({nivel_alfa(a)}). Ómega = {fmt(o)}. IC95% do alfa = [{fmt(lo)}; {fmt(hi)}]. "
+            + (f'RMSR do modelo unifatorial = {fmt(rmsr)}. ' if np.isfinite(rmsr) else '')
+            + linha['Observações'])
+        npar=int(linha['Pares com r definido']);tot=int(linha['Pares possíveis']);ind=int(linha['Pares indefinidos'])
+        if npar:
+            media=linha['r médio entre itens'];mn=linha['r mínimo entre itens'];mx=linha['r máximo entre itens']
+            observacoes.append(f"Relação entre os itens: {npar}/{tot} pares de Pearson calculáveis, {int(linha['Pares positivos'])} positivos, {int(linha['Pares negativos'])} negativos, {int(linha['Pares nulos (|r| ≤ 1e-12)'])} nulos e {ind} indefinidos. "
+                 f"Correlação média entre itens = {fmt(media)}; mínimo = {fmt(mn)} ({linha['Par com r mínimo']}); máximo = {fmt(mx)} ({linha['Par com r máximo']}). "
+                 + ('A relação média é próxima de zero (|r médio| < 0,05), sem implicar que todos os pares sejam não correlacionados. ' if abs(media)<.05 else 'A relação média é positiva, de magnitude modesta (r médio < 0,30). ' if .05<=media<.30 else 'A relação média é positiva. ' if media>=.30 else 'Em média, a relação linear é negativa. ')
+                 + ('As correlações negativas merecem revisão de codificação e conteúdo. ' if linha['Pares negativos'] else '')
+                 + 'As indicações de magnitude são descritivas, não limites universais; um número elevado de itens pode aumentar o alfa mesmo com relações médias modestas.')
+        else:observacoes.append(f'Relação entre os itens: nenhum dos {tot} pares tem correlação definida. Não é correto interpretar isto como ausência de associação ou como correlação zero.')
+        def lista(e):return ', '.join(sub.loc[sub['Estado']==e,'Código do item'].astype(str)) or 'nenhum'
+        t=f'Análise de itens (categorias exclusivas): sem alerta {nok}/{len(sub)}; a rever {ncheck}/{len(sub)}; indefinidos {ndef}/{len(sub)}.\n'
+        t+=f'Sem alerta: {lista("Sem alerta")}.\nA rever: {lista("A rever")}.\nIndefinidos: {lista("Indefinido")}.\n'
+        if len(defcorr):t+=f'Correlação item-total corrigida média = {fmt(defcorr.mean())}; mínima = {fmt(defcorr.min())}; máxima = {fmt(defcorr.max())}. {int((defcorr<.30).sum())} de {len(defcorr)} itens com r definido apresentam r < 0,30; {int((defcorr<0).sum())} têm r negativo. '
+        n_sobe=int((sem>1e-10).sum())
+        t+=f'Em {n_sobe} itens, o alfa aumentaria se o item fosse retirado (mesmos casos completos). '
+        t+='Utilize «Ver itens» para consultar a relação de cada item com a escala e com os restantes itens. Indefinido significa correlação item-total não calculável; não constitui um resultado zero.'
+        observacoes.append(t)
+        conclusoes.append(f'{g} — '+conclusao_escala(a,o,lo,hi,rmsr))
+    # Compare groups only when a global analysis confirms compatible selected items,
+    # or the selected headers are identical after stripping their Excel addresses.
+    by=r.set_index('Grupo')
+    if 'Grupo 1' in by.index and 'Grupo 2' in by.index:
+        c1=it[it['Grupo']=='Grupo 1'];c2=it[it['Grupo']=='Grupo 2']
+        norm=lambda x:normalizar(re.sub(r'^\[[^]]+\]\s*','',str(x)))
+        mesmos=('Global' in by.index or (len(c1)==len(c2) and [norm(x) for x in c1['Item']]==[norm(x) for x in c2['Item']]))
+        a1,a2=by.loc['Grupo 1','Alfa de Cronbach'],by.loc['Grupo 2','Alfa de Cronbach']
+        if mesmos and np.isfinite(a1) and np.isfinite(a2):
+            difer=abs(a1-a2)
+            if difer<1e-10:conclusoes.append('Comparação: os dois grupos apresentam o mesmo alfa descritivo.')
+            else:conclusoes.append(f'Comparação: o Grupo {1 if a1>a2 else 2} apresenta o alfa mais elevado (diferença = {fmt(difer)}). Esta diferença é descritiva: não foi testada a igualdade dos coeficientes e não demonstra diferença de competência.')
+            r1,r2=by.loc['Grupo 1','r médio entre itens'],by.loc['Grupo 2','r médio entre itens']
+            if np.isfinite(r1) and np.isfinite(r2):
+                conclusoes.append(f'Relação entre itens: r médio de {fmt(r1)} no Grupo 1 e {fmt(r2)} no Grupo 2. Os itens sem alerta são {int(by.loc["Grupo 1","Sem alerta"])}/{int(by.loc["Grupo 1","Itens (k)"])} e {int(by.loc["Grupo 2","Sem alerta"])}/{int(by.loc["Grupo 2","Itens (k)"])}. Estas medidas ajudam a compreender a consistência interna observada, mas não determinam, isoladamente, a validade do instrumento.')
+            if 'Global' in by.index:conclusoes.append('O alfa global resulta da junção dos participantes, não da média dos alfas. Pode ocultar diferenças entre os grupos; a interpretação deve considerar os resultados estratificados.')
+        elif not mesmos:conclusoes.append('Não se comparam diretamente os grupos: não foi estabelecida a correspondência dos itens selecionados.')
+    observacoes.append('CONCLUSÃO FINAL\n'+'\n'.join(conclusoes))
+    observacoes.append('CRITÉRIOS E LIMITAÇÕES\nSem alerta: r item-total ≥ 0,30 e nenhum aumento detetado do alfa ao excluir o item; a rever: r definido < 0,30 ou aumento do alfa; indefinido: r item-total não calculável. Os três grupos de itens não se sobrepõem. Estes critérios são exploratórios, não uma decisão automática de exclusão. α e ω não provam validade nem unidimensionalidade. As correlações apresentadas são de Pearson sobre os itens observados; o relatório ADORA completo inclui ainda análise ordinal e dimensionalidade.')
+    return ['\n'.join(c) for c in cards],'\n\n'.join(observacoes)
+
+
+# MOTOR CIENTÍFICO ADORA (mantém os cálculos da versão 3 anterior)
+import argparse
+import math
+import re
+import sys
+import unicodedata
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+from openpyxl import Workbook, load_workbook
+from openpyxl.styles import Alignment, Font, PatternFill
+from openpyxl.chart import BarChart, Reference
+from openpyxl.utils import get_column_letter
+
+adora_VERSAO = "3.0 — Análise psicométrica ADORA"
+DIMENSOES = ("Importância", "Dificuldade")
+DOMINIOS = {
+    1: ("Recolha de informação sobre a situação", 4),
+    2: ("Recolha de informação sobre os recursos", 4),
+    3: ("Recolha de informação sobre riscos e perigos", 2),
+    4: ("Análise da informação selecionada", 4),
+    5: ("Objetivos estratégicos de prevenção ou mitigação", 3),
+    6: ("Elaboração do plano de ação", 5),
+    7: ("Comunicação do plano de ação", 5),
+    8: ("Diagnósticos, resultados e intervenções", 2),
+    9: ("Avaliação dos resultados", 2),
+}
+ITENS = tuple(f"{d}.{j}" for d, (_, k) in DOMINIOS.items() for j in range(1, k + 1))
+
+
+def adora_normalizar(valor):
+    s = unicodedata.normalize("NFKD", str(valor or "").lower())
+    return re.sub(r"\s+", " ", "".join(c for c in s if not unicodedata.combining(c))).strip()
+
+
+def vazio(v):
+    return v is None or (isinstance(v, str) and not v.strip())
+
+
+def numero(v):
+    if vazio(v):
+        return math.nan
+    if isinstance(v, bool):
+        return math.nan
+    try:
+        return float(str(v).strip().replace(",", "."))
+    except (ValueError, TypeError):
+        return math.nan
+
+
+def identificar_cabecalho(linhas):
+    """Procura, nas primeiras 30 linhas, os cabeçalhos das duas dimensões."""
+    for r, linha in enumerate(linhas[:30]):
+        mapa = {
+            dim: [c for c, v in enumerate(linha)
+                  if f"grau de {adora_normalizar(dim)}" in adora_normalizar(v)]
+            for dim in DIMENSOES
+        }
+        if all(len(mapa[dim]) == 31 for dim in DIMENSOES):
+            return r, mapa
+    return None
+
+
+def identificar_item(linhas, r, c, dim):
+    # No Excel ADORA o número do critério está na linha acima, na
+    # coluna do tipo de saber (à esquerda da importância e dificuldade).
+    offset = 1 if dim == "Importância" else 2
+    for rr in range(r - 1, max(-1, r - 5), -1):
+        for cc in (c - offset, c):
+            if cc < 0:
+                continue
+            v = linhas[rr][cc]
+            m = re.match(r"\s*(\d+\.\d+)(?!\d)", str(v or ""))
+            if m and m.group(1) in ITENS:
+                return m.group(1)
+    return None
+
+
+@dataclass
+class Grupo:
+    nome: str
+    folha: str
+    linhas_excel: tuple[int, ...]
+    dados: dict[str, np.ndarray]
+
+
+def ler_grupo(linhas, folha, cabecalho):
+    r, mapa = cabecalho
+    mapa_itens = {}
+    for dim, colunas in mapa.items():
+        ids = [identificar_item(linhas, r, c, dim) for c in colunas]
+        if len(set(ids)) != 31 or set(ids) != set(ITENS):
+            raise ValueError(f"{folha}: não foi possível identificar inequivocamente os 31 critérios de {dim}. "
+                             "Verifique se os números 1.1 a 9.2 estão nas linhas acima dos cabeçalhos.")
+        # Alinhamento por ID real, não pela posição absoluta da coluna.
+        mapa_itens[dim] = dict(zip(ids, colunas))
+
+    idade = next((c for c, v in enumerate(linhas[r]) if "idade" in adora_normalizar(v)), None)
+    colunas_escala = [c for dim in DIMENSOES for c in mapa_itens[dim].values()]
+    candidatos = []
+    for i in range(r + 1, len(linhas)):
+        linha = linhas[i]
+        idade_valida = idade is not None and 15 <= numero(linha[idade]) <= 110
+        tem_resposta = any(numero(linha[c]) in (1, 2, 3) for c in colunas_escala)
+        if idade_valida or tem_resposta:
+            candidatos.append(i)
+    if not candidatos:
+        raise ValueError(f"{folha}: não foram encontradas linhas de participantes.")
+    # O questionário contém um bloco contínuo de participantes.
+    # Se aparecerem números válidos no rodapé, não aceitar sem revisão.
+    if candidatos != list(range(candidatos[0], candidatos[-1] + 1)):
+        raise ValueError(f"{folha}: foram encontradas linhas de respostas não consecutivas. "
+                         "Verifique linhas vazias, estatísticas ou legendas misturadas com respostas.")
+    dados = {}
+    for dim in DIMENSOES:
+        matriz = np.full((len(candidatos), len(ITENS)), np.nan, dtype=float)
+        for ii, i in enumerate(candidatos):
+            for j, item in enumerate(ITENS):
+                c = mapa_itens[dim][item]
+                v = linhas[i][c]
+                if vazio(v):
+                    continue
+                n = numero(v)
+                if n not in (1, 2, 3):
+                    raise ValueError(f"{folha}, célula {get_column_letter(c+1)}{i+1}, "
+                                     f"{dim}, critério {item}: valor {v!r} fora da escala 1, 2, 3.")
+                matriz[ii, j] = n
+        dados[dim] = matriz
+    return Grupo("", folha, tuple(i + 1 for i in candidatos), dados)
+
+
+def adora_ler_questionario(caminho):
+    wb = load_workbook(caminho, read_only=True, data_only=True)
+    grupos = []
+    try:
+        for ws in wb.worksheets:
+            linhas = list(ws.values)
+            if not linhas:
+                continue
+            cabecalho = identificar_cabecalho(linhas)
+            if cabecalho:
+                grupos.append(ler_grupo(linhas, ws.title, cabecalho))
+    finally:
+        wb.close()
+    if len(grupos) != 2:
+        raise ValueError(f"Foram encontradas {len(grupos)} folhas com os 31 critérios de cada dimensão. "
+                         "São necessárias exatamente duas folhas de respostas.")
+    def ordem(g):
+        m = re.search(r"(?:grupo|group)\s*([12])\b", adora_normalizar(g.folha))
+        return int(m.group(1)) if m else None
+    ids = [ordem(g) for g in grupos]
+    if set(ids) == {1, 2}:
+        grupos.sort(key=ordem)
+    for i, g in enumerate(grupos, 1):
+        g.nome = f"Grupo {i}"
+    return grupos
+
+
+@dataclass
+class Resultado:
+    amostra: str
+    dimensao: str
+    dominio: str
+    k: int
+    n_original: int
+    n: int
+    soma_variancias: float
+    variancia_total: float
+    alfa: float
+    constantes: tuple[str, ...]
+
+
+def adora_alfa_cronbach(x):
+    """Alfa clássico não padronizado: k/(k-1)*(1-soma(var itens)/var total)."""
+    x = np.asarray(x, dtype=float)
+    if x.ndim != 2 or x.shape[0] < 2 or x.shape[1] < 2 or not np.isfinite(x).all():
+        return math.nan
+    k = x.shape[1]
+    variancia_total = float(np.var(x.sum(axis=1), ddof=1))
+    if variancia_total <= 0:
+        return math.nan
+    return float(k / (k - 1) * (1 - np.var(x, axis=0, ddof=1).sum() / variancia_total))
+
+
+def calcular_escala(x, amostra, dimensao, dominio, itens):
+    x = np.asarray(x, dtype=float)
+    n_original, k = x.shape
+    # Exclusão por caso completo, separadamente por escala analisada.
+    valido = x[np.isfinite(x).all(axis=1)]
+    n = len(valido)
+    if n < 2:
+        return Resultado(amostra, dimensao, dominio, k, n_original, n,
+                         math.nan, math.nan, math.nan, ())
+    variancias = np.var(valido, axis=0, ddof=1)
+    vt = float(np.var(valido.sum(axis=1), ddof=1))
+    const = tuple(i for i, v in zip(itens, variancias) if v == 0)
+    return Resultado(amostra, dimensao, dominio, k, n_original, n,
+                     float(variancias.sum()), vt, adora_alfa_cronbach(valido), const)
+
+
+def adora_analisar(grupos):
+    total = {d: np.concatenate([g.dados[d] for g in grupos], axis=0) for d in DIMENSOES}
+    amostras = [("Total", total)] + [(g.nome, g.dados) for g in grupos]
+    resultados = []
+    for nome, dados in amostras:
+        for dim in DIMENSOES:
+            matriz = dados[dim]
+            # Todos os critérios, inclusive os de variância nula.
+            resultados.append(calcular_escala(matriz, nome, dim, "Global", ITENS))
+            for dominio in DOMINIOS:
+                idx = [j for j, i in enumerate(ITENS) if i.startswith(f"{dominio}.")]
+                resultados.append(calcular_escala(matriz[:, idx], nome, dim, str(dominio),
+                                                tuple(ITENS[j] for j in idx)))
+    return resultados
+
+
+def obter(resultados, amostra, dimensao, dominio="Global"):
+    return next(r for r in resultados if (r.amostra, r.dimensao, r.dominio) ==
+                (amostra, dimensao, dominio))
+
+
+def adora_fmt(v, casas=4):
+    return f"{v:.{casas}f}".replace(".", ",") if math.isfinite(v) else "Indefinido"
+
+
+def excel_num(v):
+    return v if math.isfinite(v) else None
+
+
+def formatar_folha(ws, formatos=None):
+    """Formatação de relatório; os resultados permanecem células numéricas."""
+    ws.freeze_panes = "B2"
+    ws.auto_filter.ref = ws.dimensions
+    for cell in ws[1]:
+        cell.font = Font(bold=True, color="FFFFFF")
+        cell.fill = PatternFill("solid", fgColor="244B68")
+        cell.alignment = Alignment(wrap_text=True, vertical="center")
+    ws.row_dimensions[1].height = 30
+    for row in ws.iter_rows(min_row=2):
+        for cell in row:
+            if row[0].row % 2 == 0:
+                cell.fill = PatternFill("solid", fgColor="EDF4F7")
+            if formatos and cell.column in formatos and isinstance(cell.value, (float, int)):
+                cell.number_format = formatos[cell.column]
+    for col in ws.columns:
+        largura = max(len(str(cell.value or "")) for cell in col)
+        ws.column_dimensions[col[0].column_letter].width = min(58, max(14, largura + 3))
+
+
+def adicionar_graficos_excel(wb):
+    """Gráficos editáveis no Excel ligados às células de resultados."""
+    ws = wb.create_sheet("Gráficos")
+    ws.sheet_view.showGridLines = False
+    ws["A1"] = "Alfa de Cronbach — comparação das dimensões e dos grupos"
+    ws["A1"].font = Font(bold=True, size=16, color="244B68")
+    def grafico(origem, colunas, cats, titulo, posicao, minimo):
+        c = BarChart()
+        c.type = "col"
+        c.grouping = "clustered"
+        c.overlap = 0
+        c.title = titulo
+        c.y_axis.title = "Alfa de Cronbach"
+        c.y_axis.scaling.min = minimo
+        c.y_axis.scaling.max = 1
+        c.x_axis.title = "Amostra" if cats == "global" else "Domínio"
+        c.height, c.width = 12, 24
+        c.legend.position = "b"
+        for col in colunas:
+            c.add_data(Reference(origem, min_col=col, min_row=1, max_row=origem.max_row),
+                       titles_from_data=True)
+        c.set_categories(Reference(origem, min_col=1, min_row=2, max_row=origem.max_row))
+        for ser, cor in zip(c.series, ("0072B2", "D55E00", "009E73")):
+            ser.graphicalProperties.solidFill = cor
+            ser.graphicalProperties.line.solidFill = cor
+        ws.add_chart(c, posicao)
+    g = wb["Resultados globais"]
+    d = wb["Resultados por domínio"]
+    def limite(origem, cols):
+        valores = [origem.cell(r, c).value for c in cols for r in range(2, origem.max_row+1)]
+        minimo = min([0] + [v for v in valores if isinstance(v, (int, float))])
+        return math.floor(minimo * 10) / 10 - 0.05 if minimo < 0 else 0
+    grafico(g, [4, 6], "global", "Consistência interna por amostra", "A3", limite(g, [4, 6]))
+    grafico(d, [4, 6, 8], "dominio", "Importância por domínio", "A28", limite(d, [4, 6, 8]))
+    grafico(d, [5, 7, 9], "dominio", "Dificuldade por domínio", "A53", limite(d, [5, 7, 9]))
+
+
+def criar_figuras(resultados, grupos, completo=None):
+    """Duas figuras de publicação, sem alterar os valores calculados."""
+    from matplotlib.figure import Figure
+    from matplotlib.ticker import FuncFormatter
+    nomes = ["Total"] + [g.nome for g in grupos]
+    cores_dim = ("#0072B2", "#D55E00")
+    cores_amostra = ("#0072B2", "#D55E00", "#009E73")
+    def ylim(valores):
+        finitos = [v for v in valores if math.isfinite(v)]
+        minimo = min([0] + finitos)
+        return (minimo - max(.08, abs(minimo)*.08) if minimo < 0 else 0, 1.08)
+    def estilo(ax, vals):
+        ax.set_ylim(*ylim(vals))
+        ax.set_ylabel("Alfa de Cronbach (α)")
+        ax.set_axisbelow(True)
+        ax.grid(axis="y", alpha=.2, linewidth=.7)
+        ax.axhline(0, color="#64748b", linewidth=.8)
+        ax.axhline(.70, color="#64748b", linewidth=1.2, linestyle="--",
+                   label="Referência convencional: 0,70")
+        ax.yaxis.set_major_formatter(FuncFormatter(lambda x, _: f"{x:.1f}".replace(".", ",")))
+        for lado in ("top", "right"):
+            ax.spines[lado].set_visible(False)
+    fig = Figure(figsize=(8.8, 5.1), constrained_layout=True, facecolor="white")
+    ax = fig.subplots()
+    xx = np.arange(len(nomes))
+    w = .32
+    vals = [obter(resultados, n, d).alfa for d in DIMENSOES for n in nomes]
+    for j, dim in enumerate(DIMENSOES):
+        v = [obter(resultados, n, dim).alfa for n in nomes]
+        barras = ax.bar(xx+(j-.5)*w, v, width=w, color=cores_dim[j], label=dim)
+        for bar, valor in zip(barras, v):
+            if math.isfinite(valor):
+                ax.annotate(adora_fmt(valor, 3), (bar.get_x()+bar.get_width()/2, valor),
+                            xytext=(0, 5 if valor>=0 else -5), textcoords="offset points",
+                            ha="center", va="bottom" if valor>=0 else "top", fontsize=10)
+    ax.set_xticks(xx, [f"{n}\n(N={obter(resultados,n,DIMENSOES[0]).n_original})" for n in nomes])
+    estilo(ax, vals)
+    ax.set_title("Consistência interna por dimensão e grupo", fontsize=14, fontweight="bold", pad=18)
+    ax.legend(loc="upper center", bbox_to_anchor=(.5, 1.00), ncol=3, frameon=False, fontsize=9)
+    # O espaço reservado acima do máximo evita a sobreposição da legenda.
+    fig2 = Figure(figsize=(10.5, 8.0), constrained_layout=True, facecolor="white")
+    axes = fig2.subplots(2, 1, sharex=True)
+    dominios = list(DOMINIOS)
+    xx = np.arange(9)
+    w = .24
+    todos = [obter(resultados,n,d,str(dom)).alfa for dom in dominios for n in nomes for d in DIMENSOES]
+    for ax, dim in zip(axes, DIMENSOES):
+        for j, nome in enumerate(nomes):
+            v = [obter(resultados,nome,dim,str(dom)).alfa for dom in dominios]
+            ax.bar(xx+(j-1)*w, v, width=w, color=cores_amostra[j], label=nome)
+        estilo(ax, todos)
+        ax.set_title(dim, fontsize=12, fontweight="bold", loc="left")
+        ax.set_xticks(xx, [f"D{dom}" for dom in dominios])
+    axes[0].legend(loc="upper center", bbox_to_anchor=(.5, 1.0), ncol=4, frameon=False, fontsize=9)
+    axes[1].set_xlabel("Domínio de competência")
+    fig2.suptitle("Consistência interna dos nove domínios", fontsize=15, fontweight="bold")
+    figuras = [("cronbach_global", fig), ("cronbach_dominios", fig2)]
+    if completo is not None:
+        figuras.extend(figuras_completas(completo))
+    return figuras
+
+
+def adora_exportar_graficos(pasta, resultados, grupos, completo=None):
+    """Exporta PNG (300 dpi) e PDF vetorial para publicação."""
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    pasta = Path(pasta)
+    pasta.mkdir(parents=True, exist_ok=True)
+    ficheiros = []
+    for nome, fig in criar_figuras(resultados, grupos, completo):
+        FigureCanvasAgg(fig)
+        for ext in ("png", "pdf"):
+            destino = pasta / f"{nome}.{ext}"
+            fig.savefig(destino, dpi=300, bbox_inches="tight", facecolor="white")
+            ficheiros.append(destino)
+        fig.clear()
+    return ficheiros
+
+
+def adora_exportar_excel(destino, resultados, grupos, origem, completo=None):
+    destino = Path(destino)
+    if destino.resolve() == Path(origem).resolve():
+        raise ValueError("O ficheiro de resultados não pode substituir o Excel de origem.")
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Resultados globais"
+    ws.append(["Amostra", "N original", "N importância", "α importância",
+               "N dificuldade", "α dificuldade", "N.º critérios"])
+    nomes = ["Total"] + [g.nome for g in grupos]
+    for nome in nomes:
+        a, b = [obter(resultados, nome, d) for d in DIMENSOES]
+        ws.append([nome, a.n_original, a.n, excel_num(a.alfa), b.n, excel_num(b.alfa), a.k])
+    formatar_folha(ws, {4: "0.0000", 6: "0.0000"})
+
+    ws = wb.create_sheet("Resultados por domínio")
+    ws.append(["Domínio", "Descrição", "N.º critérios"] +
+              [f"{n} — {d}" for n in nomes for d in DIMENSOES])
+    for dom, (desc, k) in DOMINIOS.items():
+        ws.append([dom, desc, k] + [excel_num(obter(resultados, n, d, str(dom)).alfa)
+                                  for n in nomes for d in DIMENSOES])
+    for row in ws.iter_rows(min_row=2, max_col=2):
+        row[1].alignment = Alignment(wrap_text=True, vertical="center")
+        ws.row_dimensions[row[0].row].height = 32
+    formatar_folha(ws, {c: "0.0000" for c in range(4, 10)})
+
+    ws = wb.create_sheet("Detalhes do cálculo")
+    ws.append(["Amostra", "Dimensão", "Domínio", "k", "N original", "N analisado",
+               "N excluído", "Σ variâncias amostrais", "Variância da soma",
+               "Alfa de Cronbach", "Critérios de variância nula", "Estado"])
+    for r in resultados:
+        obs = "Calculado" if math.isfinite(r.alfa) else "Indefinido"
+        if math.isfinite(r.alfa) and r.alfa < 0:
+            obs = "Alfa negativo"
+        ws.append([r.amostra, r.dimensao, r.dominio, r.k, r.n_original, r.n,
+                   r.n_original - r.n, excel_num(r.soma_variancias),
+                   excel_num(r.variancia_total), excel_num(r.alfa),
+                   ", ".join(r.constantes), obs])
+    formatar_folha(ws, {8: "0.000000", 9: "0.000000", 10: "0.000000"})
+
+    ws = wb.create_sheet("Metodologia")
+    ws.append(["Campo", "Descrição"])
+    notas = [
+        ("Programa", adora_VERSAO),
+        ("Ficheiro de origem", Path(origem).name),
+        ("Método", "Alfa de Cronbach clássico, não padronizado"),
+        ("Fórmula", "k/(k−1) × (1 − Σ variâncias dos itens / variância da soma)"),
+        ("Variâncias", "Amostrais (denominador n−1)"),
+        ("Escala", "Respostas numéricas 1, 2 ou 3; sem recodificação"),
+        ("Dimensões", "Importância e dificuldade calculadas separadamente"),
+        ("Omissos", "Exclusão por caso completo em cada escala; N original e N analisado registados"),
+        ("Itens constantes", "Mantidos; identificados na folha Detalhes do cálculo"),
+        ("Variância total nula", "Alfa indefinido; não substituído por zero"),
+        ("Alfas negativos", "Mantidos sem truncar a zero"),
+        ("Interpretação", "Alfa avalia consistência interna, não demonstra validade psicométrica"),
+    ]
+    notas.extend((g.nome, f"Folha: {g.folha} | N={len(g.linhas_excel)} | "
+                            f"Linhas Excel: {g.linhas_excel[0]}–{g.linhas_excel[-1]}")
+                 for g in grupos)
+    for linha in notas:
+        ws.append(linha)
+    formatar_folha(ws)
+    ws.column_dimensions["B"].width = 95
+    for row in ws.iter_rows(min_row=2):
+        row[1].alignment = Alignment(wrap_text=True, vertical="center")
+        ws.row_dimensions[row[0].row].height = 32
+    adicionar_graficos_excel(wb)
+    if completo is not None:
+        folhas_completas(wb, completo)
+    wb.save(destino)
+    wb.close()
+
+
+def adora_texto_resultados(resultados, grupos):
+    nomes = ["Total"] + [g.nome for g in grupos]
+    linhas = ["RESULTADOS GLOBAIS — ALFA DE CRONBACH", "",
+              f"{'Amostra':<12} {'N I':>6} {'α I':>12} {'N D':>6} {'α D':>12}"]
+    for n in nomes:
+        a, b = [obter(resultados, n, d) for d in DIMENSOES]
+        linhas.append(f"{n:<12} {a.n:>6} {adora_fmt(a.alfa):>12} {b.n:>6} {adora_fmt(b.alfa):>12}")
+    linhas.extend(["", "RESULTADOS POR DOMÍNIO",
+                   "Dom.  k  Total I   Total D     G1 I      G1 D      G2 I      G2 D"])
+    for dom, (_, k) in DOMINIOS.items():
+        valores = [adora_fmt(obter(resultados, n, d, str(dom)).alfa) for n in nomes for d in DIMENSOES]
+        linhas.append(f"{dom:>4} {k:>2} " + " ".join(f"{v:>9}" for v in valores))
+    linhas += ["", "DADOS DO CÁLCULO GLOBAL",
+               "Amostra | Dimensão | k | N | Σ variâncias | Variância total | α"]
+    for r in resultados:
+        if r.dominio == "Global":
+            linhas.append(f"{r.amostra} | {r.dimensao} | {r.k} | {r.n} | "
+                          f"{adora_fmt(r.soma_variancias,6)} | {adora_fmt(r.variancia_total,6)} | {adora_fmt(r.alfa,6)}")
+    linhas += ["", "VERIFICAÇÃO DOS DADOS"]
+    for g in grupos:
+        linhas.append(f"{g.nome}: {g.folha}; {len(g.linhas_excel)} participantes; "
+                      f"linhas {g.linhas_excel[0]} a {g.linhas_excel[-1]} do Excel.")
+    for r in resultados:
+        if r.dominio == "Global" and r.constantes:
+            linhas.append(f"{r.amostra} / {r.dimensao}: itens de variância nula: "
+                          f"{', '.join(r.constantes)} (mantidos).")
+        if r.dominio == "Global" and r.n != r.n_original:
+            linhas.append(f"{r.amostra} / {r.dimensao}: {r.n_original-r.n} casos incompletos excluídos.")
+    linhas += ["", "I = Importância; D = Dificuldade.",
+               "Alfas negativos são mantidos. Alfa indefinido não equivale a zero.",
+               "O alfa mede consistência interna, não confirma por si só validade."]
+    return "\n".join(linhas)
+
+
+# ---------------------------------------------------------------------------
+# Análise psicométrica complementar (versão 3)
+# ---------------------------------------------------------------------------
+from scipy.optimize import minimize_scalar, least_squares
+from scipy.special import ndtr, ndtri
+from scipy.stats import chi2
+from numpy.polynomial.legendre import leggauss
+
+_NOS, _PESOS = leggauss(48)
+LIMITE_POLICORICO = 0.995
+
+
+def alfa_correlacao(r):
+    """Alfa padronizado a partir de uma matriz de correlações."""
+    k = r.shape[0]
+    v = float(r.sum())
+    if k < 2 or not np.isfinite(r).all() or v <= 1e-12:
+        return math.nan
+    return float(k / (k - 1) * (1 - k / v))
+
+
+def bootstrap_alfa(x, repeticoes, seed):
+    """IC percentil de 95%, reamostrando participantes completos."""
+    if len(x) < 3 or repeticoes <= 0 or not math.isfinite(adora_alfa_cronbach(x)):
+        return math.nan, math.nan, 0
+    rng = np.random.default_rng(seed)
+    n, k = x.shape
+    valores = []
+    for inicio in range(0, repeticoes, 64):
+        z = x[rng.integers(0, n, size=(min(64, repeticoes-inicio), n))]
+        v = z.sum(axis=2).var(axis=1, ddof=1)
+        vi = z.var(axis=1, ddof=1).sum(axis=1)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            a = k/(k-1)*(1-vi/v)
+        valores.extend(a[np.isfinite(a) & (v > 0)])
+    if len(valores) < max(100, .95*repeticoes):
+        return math.nan, math.nan, len(valores)
+    lo, hi = np.quantile(valores, [.025,.975])
+    return float(lo), float(hi), len(valores)
+
+
+def cdf_bivariada(a, b, rho):
+    """CDF normal bivariada via identidade de Plackett e quadratura fixa.
+
+    a, b são limiares finitos. Em rho=0 obtém-se independência.
+    Integração em t=sin(theta) para evitar a singularidade 1/sqrt(1-t²).
+    """
+    ang = math.asin(rho)
+    theta = ang * (_NOS + 1) / 2
+    t = np.sin(theta)
+    den = 2*np.cos(theta)**2
+    a = np.asarray(a)[..., None]
+    b = np.asarray(b)[..., None]
+    expo = -(a*a - 2*t*a*b + b*b)/den
+    integral = ang/(4*np.pi) * np.sum(np.exp(expo)*_PESOS, axis=-1)
+    return ndtr(a[...,0])*ndtr(b[...,0]) + integral
+
+
+def policorica(x, y):
+    """Estimativa em dois passos da correlação policórica/tetracórica.
+    Limiares marginais empíricos; maximização da verosimilhança bivariada.
+    Categorias não observadas são omitidas, sem pseudocontagens.
+    """
+    _, ix = np.unique(x, return_inverse=True)
+    _, iy = np.unique(y, return_inverse=True)
+    a, b = int(ix.max()+1), int(iy.max()+1)
+    if a < 2 or b < 2:
+        return math.nan, False, 0, False
+    tab = np.bincount(ix*b+iy, minlength=a*b).reshape(a,b)
+    ma, mb = tab.sum(axis=1), tab.sum(axis=0)
+    ca, cb = np.cumsum(ma)/len(x), np.cumsum(mb)/len(x)
+    ta, tb = ndtri(ca[:-1]), ndtri(cb[:-1])
+    aa, bb = np.meshgrid(ta, tb, indexing="ij")
+    def nll(rho):
+        grid = np.zeros((a+1,b+1))
+        grid[1:-1,1:-1] = cdf_bivariada(aa,bb,rho)
+        grid[1:,-1] = ca
+        grid[-1,1:] = cb
+        prob = np.diff(np.diff(grid,axis=0),axis=1)
+        prob = np.maximum(prob, 1e-15)
+        return float(-np.sum(tab*np.log(prob)))
+    opt = minimize_scalar(nll, bounds=(-LIMITE_POLICORICO,LIMITE_POLICORICO),
+                          method="bounded", options={"xatol":1e-5})
+    if not opt.success or not np.isfinite(opt.fun):
+        return math.nan, False, int((tab==0).sum()), min(ma.min(),mb.min())<=5
+    rho=float(opt.x)
+    return rho, abs(rho)>=.99, int((tab==0).sum()), bool(min(ma.min(),mb.min())<=5)
+
+
+def matriz_policorica(x, cache):
+    k=x.shape[1]
+    r=np.eye(k)
+    borda=raros=zeros=0
+    diagnosticos=[]
+    for i in range(k):
+        for j in range(i+1,k):
+            # Reutilizar o mesmo par nos domínios se a seleção de linhas for idêntica.
+            key=(x[:,i].tobytes(),x[:,j].tobytes())
+            if key not in cache:
+                cache[key]=policorica(x[:,i],x[:,j])
+            rho, lim, vazias, raro = cache[key]
+            r[i,j]=r[j,i]=rho
+            borda+=int(lim)
+            zeros+=int(vazias>0)
+            raros+=int(raro)
+            diagnosticos.append((i,j,rho,lim,vazias,raro))
+    return r,borda,zeros,raros,diagnosticos
+
+
+def regularizar_correlacao(r):
+    """Sensibilidade: truncar autovalores negativos e renormalizar diagonal.
+
+    Não é apresentada como a matriz policórica observada, nem como validação.
+    """
+    valores,vetores=np.linalg.eigh(r)
+    if valores[0]>=1e-8:
+        return r.copy(),float(valores[0]),0.0
+    m=(vetores*np.maximum(valores,1e-6))@vetores.T
+    sd=np.sqrt(np.diag(m))
+    m=m/np.outer(sd,sd)
+    np.fill_diagonal(m,1.0)
+    return m,float(valores[0]),float(np.max(np.abs(m-r)))
+
+
+def omega_unifatorial(x):
+    """Ómega da soma observada, modelo congenérico de um fator.
+
+    Ajuste ULS aos elementos fora da diagonal da correlação Pearson, com
+    escala original recuperada pelos desvios-padrão dos itens. A estimativa
+    depende do modelo; RMSR e cargas são fornecidos para avaliação.
+    """
+    n,k=x.shape
+    if n<3 or k<3:
+        return math.nan,math.nan,None,"Requer pelo menos três itens não constantes."
+    sd=x.std(axis=0,ddof=1)
+    r=np.corrcoef(x,rowvar=False)
+    i,j=np.triu_indices(k,1)
+    alvos=r[i,j]
+    val,vec=np.linalg.eigh(r)
+    inicial=np.clip(vec[:,-1]*np.sqrt(max(0,val[-1]-1)),-.9,.9)
+    def resid(l):
+        return l[i]*l[j]-alvos
+    def jac(l):
+        J=np.zeros((len(i),k))
+        idx=np.arange(len(i))
+        J[idx,i]=l[j]
+        J[idx,j]=l[i]
+        return J
+    fits=[]
+    rng=np.random.default_rng(907)
+    for start in (inicial,np.full(k,.5),rng.uniform(-.6,.6,k)):
+        try:
+            fit=least_squares(resid,start,jac=jac,bounds=(-.9999,.9999),max_nfev=250)
+            if fit.success and np.isfinite(fit.cost):
+                fits.append(fit)
+        except (ValueError,np.linalg.LinAlgError,FloatingPointError):
+            continue
+    if not fits:
+        return math.nan,math.nan,None,"Ajuste unifatorial não convergiu."
+    l=min(fits,key=lambda f:f.cost).x
+    if l[np.argmax(np.abs(l))]<0:
+        l=-l
+    cargas=l*sd
+    erro=(1-l*l)*sd*sd
+    denom=cargas.sum()**2+erro.sum()
+    omega=float(cargas.sum()**2/denom) if denom>0 else math.nan
+    rmsr=float(np.sqrt(np.mean(resid(l)**2)))
+    avisos=[]
+    if k==3: avisos.append("Modelo unifatorial de três itens: ajuste saturado.")
+    if np.max(np.abs(l))>.995: avisos.append("Carga em fronteira.")
+    if np.any(l<-.10): avisos.append("Cargas de sinais opostos.")
+    if rmsr>.08: avisos.append("RMSR > 0,08: resíduos elevados (referência exploratória).")
+    if n<=k: avisos.append("N <= k.")
+    return omega,rmsr,l," ".join(avisos) or "Estimativa dependente do modelo; confirmar dimensionalidade."
+
+
+def corr_segura(x,y):
+    if len(x)<2 or np.std(x)==0 or np.std(y)==0:
+        return math.nan
+    return float(np.corrcoef(x,y)[0,1])
+
+
+def varimax(l):
+    p,k=l.shape
+    if k<=1:
+        return l
+    rot=np.eye(k)
+    ant=0
+    for _ in range(100):
+        z=l@rot
+        u,s,v=np.linalg.svd(l.T@(z**3-z@np.diag(np.sum(z*z,axis=0)/p)))
+        rot=u@v
+        obj=s.sum()
+        if ant and obj-ant<1e-7*ant:
+            break
+        ant=obj
+    z=l@rot
+    for j in range(k):
+        if z[np.argmax(np.abs(z[:,j])),j]<0:
+            z[:,j]*=-1
+    return z
+
+
+def eixos_principais(r,m):
+    """AFE de eixos principais, rotação varimax; diagnósticos de convergência."""
+    k=len(r)
+    inv=np.linalg.pinv(r)
+    h=np.clip(1-1/np.maximum(np.diag(inv),1e-10),0,.95)
+    convergiu=False
+    fronteira=False
+    for _ in range(500):
+        reduz=r.copy()
+        np.fill_diagonal(reduz,h)
+        vals,vecs=np.linalg.eigh(reduz)
+        ordem=np.argsort(vals)[::-1][:m]
+        if np.any(vals[ordem]<=0):
+            return None,False,fronteira,"Solução sem autovalores comuns positivos suficientes."
+        l=vecs[:,ordem]*np.sqrt(vals[ordem])
+        novo=(l*l).sum(axis=1)
+        fronteira|=bool(np.any(novo>=1))
+        novo=np.clip(novo,0,.999)
+        if np.max(np.abs(novo-h))<1e-6:
+            convergiu=True
+            break
+        h=novo
+    l=varimax(l)
+    return l,convergiu,fronteira,"AFE exploratória Pearson/varimax."
+
+
+def analise_dimensional(x,itens,simulacoes,seed):
+    """Análise paralela de permutação com autovalores Pearson (ACP);
+    AFE por eixos principais apenas se for sugerido pelo menos um fator.
+    KMO e Bartlett são diagnósticos aproximados, não testes de validade.
+    """
+    n,k=x.shape
+    out={"n":n,"k":k,"itens":itens,"autovalores":np.array([]),"p95":np.array([]),
+         "fatores":None,"kmo":math.nan,"bartlett":math.nan,"df":math.nan,
+         "p":math.nan,"cargas":None,"convergiu":False,"fronteira":False,
+         "nota":""}
+    if n<3 or k<3:
+        out["nota"]="Dimensionalidade não estimada: requer três itens não constantes."
+        return out
+    r=np.corrcoef(x,rowvar=False)
+    eig=np.linalg.eigvalsh(r)[::-1]
+    out["autovalores"]=eig
+    if eig[-1]>1e-10:
+        inv=np.linalg.inv(r)
+        p=-inv/np.sqrt(np.outer(np.diag(inv),np.diag(inv)))
+        np.fill_diagonal(p,0)
+        rr=r.copy(); np.fill_diagonal(rr,0)
+        den=(rr**2).sum()+(p**2).sum()
+        if den>0:
+            out["kmo"]=float((rr**2).sum()/den)
+        sign,logdet=np.linalg.slogdet(r)
+        df=k*(k-1)//2
+        if sign>0 and n-1-(2*k+5)/6>0:
+            valor=-(n-1-(2*k+5)/6)*logdet
+            out.update(bartlett=float(valor),df=df,p=float(chi2.sf(valor,df)))
+    else:
+        out["nota"]="Matriz Pearson singular; KMO/Bartlett indisponíveis. "
+    if simulacoes<=0:
+        out["nota"]+="Análise paralela desativada."
+        return out
+    rng=np.random.default_rng(seed)
+    sims=np.empty((simulacoes,k))
+    for j in range(simulacoes):
+        z=np.column_stack([rng.permutation(x[:,i]) for i in range(k)])
+        sims[j]=np.linalg.eigvalsh(np.corrcoef(z,rowvar=False))[::-1]
+    q=np.quantile(sims,.95,axis=0)
+    m=0
+    for observado,limite in zip(eig,q):
+        if observado<=limite: break
+        m+=1
+    out["p95"]=q
+    out["fatores"]=m
+    out["nota"]+="Análise paralela de permutação/ACP; número de componentes retidos exploratório. "
+    if 0<m<k:
+        l,conv,fron,nota=eixos_principais(r,m)
+        out.update(cargas=l,convergiu=conv,fronteira=fron)
+        out["nota"]+=nota
+        if not conv: out["nota"]+=" Não convergiu; solução não confirmada."
+        if fron: out["nota"]+=" Comunalidade atingiu fronteira."
+    elif m==0:
+        out["nota"]+="Nenhum componente retido; AFE não forçada."
+    return out
+
+
+def adora_analisar_completo(grupos,resultados,repeticoes=2000,simulacoes=500,progresso=None):
+    """Complementos ao alfa original; nenhum resultado clássico é alterado."""
+    nomes=["Total"]+[g.nome for g in grupos]
+    amostras={"Total":{d:np.concatenate([g.dados[d] for g in grupos]) for d in DIMENSOES},
+              **{g.nome:g.dados for g in grupos}}
+    cache={}
+    escalas=[]; itens_rows=[]; dimensoes=[]; pares=[]
+    for pos,r0 in enumerate(resultados):
+        if progresso: progresso(f"Análise {pos+1}/{len(resultados)}: {r0.amostra} — {r0.dimensao} — {r0.dominio}")
+        ids=ITENS if r0.dominio=="Global" else tuple(i for i in ITENS if i.startswith(r0.dominio+"."))
+        idx=[ITENS.index(i) for i in ids]
+        x=amostras[r0.amostra][r0.dimensao][:,idx]
+        x=x[np.isfinite(x).all(axis=1)]
+        n=len(x)
+        constantes=np.std(x,axis=0)==0 if n else np.ones(len(ids),dtype=bool)
+        usados=tuple(i for i,c in zip(ids,constantes) if not c)
+        z=x[:,~constantes]
+        k=z.shape[1]
+        lo,hi,bval=bootstrap_alfa(x,repeticoes,20261223+pos)
+        std=ord_raw=ord_aj=mineig=delta=omega=rmsr=math.nan
+        borda=zeros=raros=0
+        nota=[]
+        cargas=None
+        if any(constantes):
+            nota.append("Itens constantes mantidos no alfa clássico e excluídos de correlações/ómega.")
+        if n>=2 and k>=2:
+            pear=np.corrcoef(z,rowvar=False)
+            std=alfa_correlacao(pear)
+            pol,borda,zeros,raros,det=matriz_policorica(z,cache)
+            if np.isfinite(pol).all():
+                ord_raw=alfa_correlacao(pol)
+                ajust,mineig,delta=regularizar_correlacao(pol)
+                ord_aj=alfa_correlacao(ajust)
+                if mineig< -1e-8:
+                    nota.append("Matriz policórica não semidefinida positiva: alfa bruto não interpretável como fiabilidade; versão regularizada apenas para sensibilidade.")
+                if delta>0.10:
+                    nota.append("Regularização alterou correlações em mais de 0,10.")
+            else:
+                nota.append("Falha na estimação de pelo menos uma correlação policórica.")
+            if borda: nota.append(f"{borda} pares perto do limite ±1.")
+            if raros: nota.append(f"{raros} pares com categoria marginal <=5 respostas.")
+            if zeros: nota.append(f"{zeros} pares com células conjuntas vazias.")
+            if r0.dominio=="Global":
+                pares.extend((r0.amostra,r0.dimensao,usados[i],usados[j],rho,int(lim),vazias,int(raro))
+                             for i,j,rho,lim,vazias,raro in det)
+            omega,rmsr,cargas,msg=omega_unifatorial(z)
+            nota.append(msg)
+        else:
+            nota.append("Menos de dois itens variáveis ou participantes insuficientes.")
+        mapa_cargas=dict(zip(usados,cargas)) if cargas is not None else {}
+        for j,item in enumerate(ids):
+            col=x[:,j]
+            resto=np.delete(x,j,axis=1)
+            rit=corr_segura(col,resto.sum(axis=1)) if n else math.nan
+            alpha_ex=adora_alfa_cronbach(resto)
+            delta_alpha=alpha_ex-r0.alfa if math.isfinite(alpha_ex) and math.isfinite(r0.alfa) else math.nan
+            etiquetas=[]
+            if constantes[j]: etiquetas.append("Variância nula")
+            if math.isfinite(rit) and rit < 0: etiquetas.append("Item-total negativa")
+            elif math.isfinite(rit) and rit < .30: etiquetas.append("Item-total < 0,30")
+            if math.isfinite(delta_alpha) and delta_alpha > 1e-6: etiquetas.append("Alfa aumenta se excluído")
+            if n and max(np.mean(col==1),np.mean(col==2),np.mean(col==3))>=.90:
+                etiquetas.append(">=90% numa categoria")
+            itens_rows.append((r0.amostra,r0.dimensao,r0.dominio,item,n,
+                              float(col.mean()) if n else math.nan,
+                              float(col.var(ddof=1)) if n>1 else math.nan,
+                              int((col==1).sum()),int((col==2).sum()),int((col==3).sum()),
+                              float(np.mean(col==1)*100) if n else math.nan,
+                              float(np.mean(col==3)*100) if n else math.nan,
+                              rit,alpha_ex,delta_alpha,
+                              mapa_cargas.get(item,math.nan),"; ".join(etiquetas)))
+        esc={"amostra":r0.amostra,"dimensao":r0.dimensao,"dominio":r0.dominio,"n":n,"k":r0.k,
+             "k_variavel":k,"constantes":", ".join(i for i,c in zip(ids,constantes) if c),
+             "alfa":r0.alfa,"ic_inf":lo,"ic_sup":hi,"boot_validos":bval,"padronizado":std,
+             "ordinal_bruto":ord_raw,"ordinal_reg":ord_aj,"min_eig":mineig,"delta_reg":delta,
+             "pares_limite":borda,"pares_zeros":zeros,"pares_raros":raros,
+             "omega":omega,"rmsr":rmsr,"nota":" ".join(nota)}
+        if r0.dominio=="Global":
+            a=analise_dimensional(z,usados,simulacoes,31981+pos)
+            a.update(amostra=r0.amostra,dimensao=r0.dimensao)
+            dimensoes.append(a)
+            if a["fatores"] is not None and a["fatores"]!=1:
+                esc["nota"]+=f" Análise paralela sugere {a['fatores']} componentes; ómega unifatorial meramente exploratório."
+        escalas.append(esc)
+    return {"escalas":escalas,"itens":itens_rows,"dimensional":dimensoes,"pares":pares,
+            "bootstrap":repeticoes,"simulacoes":simulacoes,"nomes":nomes}
+
+
+def adora_texto_completo(completo):
+    linhas=["ANÁLISE PSICOMÉTRICA COMPLEMENTAR",f"Bootstrap: {completo['bootstrap']} réplicas; análise paralela: {completo['simulacoes']} permutações.",
+            "Alfa clássico com IC bootstrap de 95%; alfa ordinal policórico; ómega unifatorial.",
+            "",f"{'Amostra':<12} {'Dimensão':<12} {'k útil':>7} {'α':>8} {'IC 95%':>19} {'α ord.':>10} {'α sens.':>10} {'ω':>10}"]
+    for e in completo["escalas"]:
+        if e["dominio"]!="Global": continue
+        ic=f"[{adora_fmt(e['ic_inf'],3)}; {adora_fmt(e['ic_sup'],3)}]"
+        marca="*" if math.isfinite(e["min_eig"]) and e["min_eig"] < -1e-8 else ""
+        ord1=adora_fmt(e["ordinal_bruto"],3)+marca
+        ord2=adora_fmt(e["ordinal_reg"],3)+marca
+        linhas.append(f"{e['amostra']:<12} {e['dimensao']:<12} {e['k_variavel']:>7} {adora_fmt(e['alfa'],3):>8} {ic:>19} {ord1:>10} {ord2:>10} {adora_fmt(e['omega'],3):>10}")
+    linhas+=["","* Matriz policórica não PSD: valor bruto inválido como prova de fiabilidade; versão regularizada meramente diagnóstica.","","DIMENSIONALIDADE EXPLORATÓRIA (dados Pearson)"]
+    for d in completo["dimensional"]:
+        linhas.append(f"{d['amostra']} / {d['dimensao']}: KMO={adora_fmt(d['kmo'],3)}; componentes retidos={d['fatores']}; "
+                      f"Bartlett p={('%.3e' % d['p']) if math.isfinite(d['p']) else 'Indefinido'}; {d['nota']}")
+    linhas+=["","NOTAS CRÍTICAS — ESCALAS GLOBAIS"]
+    for e in completo["escalas"]:
+        if e["dominio"]=="Global":
+            linhas.append(f"{e['amostra']} / {e['dimensao']}: {e['nota']}")
+    linhas+=["","Os resultados por domínio, diagnósticos item-total, alfa se eliminado, frequências, "
+             "cargas fatoriais e correlações policóricas constam das folhas adicionais do Excel.",
+             "Os valores ordinais em matrizes não PSD, o ómega com modelo inadequado e "
+             "a AFE exploratória não constituem validação psicométrica.",
+             "Os coeficientes em amostras com itens constantes usam apenas os itens variáveis; "
+             "o alfa clássico utiliza todos os itens."]
+    return "\n".join(linhas)
+
+
+def interpretar_artigo(completo):
+    """Texto dinâmico, assente nos coeficientes clássicos, sem inferência causal."""
+    g=[e for e in completo["escalas"] if e["amostra"]=="Total" and e["dominio"]=="Global"]
+    a,b=g
+    linhas=[("Metodologia","A consistência interna foi avaliada pelo alfa de Cronbach clássico, "
+              "com intervalos de confiança percentis de 95% por bootstrap de participantes. "
+              "A análise foi efetuada separadamente nas dimensões importância e dificuldade, "
+              "na amostra total, por grupo e por domínio. Foram ainda calculadas correlações "
+              "item-total corrigidas, alfa após exclusão de cada item, alfa ordinal com correlações "
+              "policóricas e ómega unifatorial. A dimensionalidade foi explorada mediante "
+              "análise paralela por permutação e análise fatorial exploratória de eixos principais "
+              "com rotação varimax, quando indicada. Os itens sem variância foram mantidos "
+              "no alfa clássico e excluídos das análises de correlação."),
+            ("Resultados",f"Na amostra total, o alfa clássico foi {adora_fmt(a['alfa'],3)} "
+              f"(IC 95%: {adora_fmt(a['ic_inf'],3)}–{adora_fmt(a['ic_sup'],3)}) para importância e "
+              f"{adora_fmt(b['alfa'],3)} (IC 95%: {adora_fmt(b['ic_inf'],3)}–{adora_fmt(b['ic_sup'],3)}) para dificuldade.")]
+    for nome in completo["nomes"][1:]:
+        ea,eb=[e for e in completo["escalas"] if e["amostra"]==nome and e["dominio"]=="Global"]
+        linhas.append(("Resultados por grupo",f"{nome}: alfa de {adora_fmt(ea['alfa'],3)} na importância "
+                       f"e {adora_fmt(eb['alfa'],3)} na dificuldade. As diferenças são descritivas."))
+    globais=[e for e in completo["escalas"] if e["dominio"]=="Global"]
+    problem=[e for e in globais if math.isfinite(e["min_eig"]) and e["min_eig"] < -1e-8]
+    if problem:
+        linhas.append(("Diagnóstico ordinal",f"As matrizes policóricas de {len(problem)} das {len(globais)} escalas globais "
+                       "não foram semidefinidas positivas, pelo que o alfa ordinal bruto não é adequado como "
+                       "estimativa de fiabilidade nessas escalas. A regularização foi examinada apenas como "
+                       "análise de sensibilidade, atendendo às categorias raras e células conjuntas vazias."))
+    linhas.append(("Ómega (exploratório)",f"Na amostra total, as estimativas unifatoriais de ómega foram "
+                   f"{adora_fmt(a['omega'],3)} (importância) e {adora_fmt(b['omega'],3)} (dificuldade), "
+                   "devendo ser interpretadas em função do ajuste e da dimensionalidade do instrumento."))
+    for dim in DIMENSOES:
+        dom=[e for e in completo["escalas"] if e["amostra"]=="Total" and e["dimensao"]==dim and e["dominio"]!="Global"]
+        vals=[e["alfa"] for e in dom if math.isfinite(e["alfa"])]
+        if vals:
+            linhas.append(("Domínios",f"{dim}: na amostra total, o alfa variou entre "
+                           f"{adora_fmt(min(vals),3)} e {adora_fmt(max(vals),3)}; {sum(v>=.70 for v in vals)} "
+                           f"dos {len(vals)} domínios com estimativa atingiram a referência convencional de 0,70."))
+        itens=[row for row in completo["itens"] if row[0]=="Total" and row[1]==dim and row[2]=="Global"]
+        rvalidos=[row[12] for row in itens if math.isfinite(row[12])]
+        linhas.append(("Análise dos itens",f"{dim}: {sum(v<.30 for v in rvalidos)} dos {len(rvalidos)} critérios "
+                       "com correlação item-total calculável apresentaram valor inferior à referência exploratória 0,30; "
+                       f"Número de correlações negativas: {sum(v<0 for v in rvalidos)}. "
+                       "A exclusão de critérios não foi realizada automaticamente."))
+    for d in completo["dimensional"]:
+        linhas.append(("Dimensionalidade",f"{d['amostra']} / {d['dimensao']}: "
+                       f"{d['fatores']} componentes retidos na análise paralela; KMO={adora_fmt(d['kmo'],3)}."))
+    linhas.append(("Discussão e limitações","O alfa não estabelece por si só a validade ou "
+                   "unidimensionalidade de uma escala. A interpretação deve considerar o número "
+                   "de itens por domínio, a concentração de respostas, os intervalos de confiança, "
+                   "a qualidade do modelo do ómega e a estabilidade das matrizes policóricas. "
+                   "Não devem ser relatados como fiabilidade confirmada coeficientes ordinais "
+                   "de matrizes não semidefinidas positivas, nem estimativas de modelos fatoriais "
+                   "inadequados. A análise paralela/AFE tem finalidade exploratória e não substitui "
+                   "a avaliação confirmatória da estrutura ou invariância entre grupos."))
+    return linhas
+
+
+def folhas_completas(wb,completo):
+    """Resultados complementares agregados, sem exportar respostas individuais."""
+    ws=wb.create_sheet("Fiabilidade completa")
+    cols=[("amostra","Amostra"),("dimensao","Dimensão"),("dominio","Domínio"),("n","N analisado"),
+          ("k","k original"),("k_variavel","k variáveis"),("constantes","Itens constantes"),
+          ("alfa","Alfa clássico"),("ic_inf","IC 95% inferior"),("ic_sup","IC 95% superior"),
+          ("boot_validos","Bootstrap válidos"),("padronizado","Alfa padronizado (k variáveis)"),
+          ("ordinal_bruto","Alfa ordinal bruto (k variáveis)"),("ordinal_reg","Alfa ordinal — sensibilidade"),
+          ("min_eig","Autovalor mínimo policórico"),("delta_reg","Alteração máx. regularização"),
+          ("pares_limite","Pares em fronteira"),("pares_zeros","Pares c/ célula vazia"),("pares_raros","Pares c/ categoria rara"),
+          ("omega","Ómega unifatorial (k variáveis)"),("rmsr","RMSR unifatorial"),("nota","Diagnóstico e advertências")]
+    ws.append([label for _,label in cols])
+    for e in completo["escalas"]:
+        ws.append([excel_num(e[chave]) if isinstance(e[chave],(float,np.floating)) else e[chave] for chave,_ in cols])
+    formatar_folha(ws,{i:"0.0000" for i in (8,9,10,12,13,14,15,16,20,21)})
+    ws.column_dimensions["V"].width=90
+    for row in ws.iter_rows(min_row=2):
+        row[-1].alignment=Alignment(wrap_text=True,vertical="top")
+        ws.row_dimensions[row[0].row].height=100
+    ws=wb.create_sheet("Diagnóstico dos itens")
+    ws.append(["Amostra","Dimensão","Domínio","Item","N","Média","Variância","n=1","n=2","n=3",
+               "% resposta 1","% resposta 3","r item-total corrigida","Alfa se eliminado",
+               "Δ alfa se eliminado","Carga ω unifatorial","Indicadores exploratórios"])
+    for row in completo["itens"]:
+        ws.append([excel_num(v) if isinstance(v,(float,np.floating)) else v for v in row])
+    formatar_folha(ws,{i:"0.0000" for i in (6,7,13,14,15,16)}|{11:"0.0",12:"0.0"})
+    ws.column_dimensions["Q"].width=75
+    ws=wb.create_sheet("Dimensionalidade")
+    ws.append(["Amostra","Dimensão","N","k variáveis","KMO","Bartlett χ² (aprox.)","gl",
+               "p (aprox.)","Componentes retidos","AFE convergiu","Fronteira","Diagnóstico"])
+    for d in completo["dimensional"]:
+        row=[d["amostra"],d["dimensao"],d["n"],d["k"],d["kmo"],d["bartlett"],d["df"],d["p"],
+             d["fatores"],str(d["convergiu"]) if d["cargas"] is not None else "N/A",
+             str(d["fronteira"]) if d["cargas"] is not None else "N/A",d["nota"]]
+        ws.append([excel_num(v) if isinstance(v,(float,np.floating)) else v for v in row])
+    formatar_folha(ws,{5:"0.000",6:"0.000",8:"0.000E+00"})
+    ws.column_dimensions["L"].width=90
+    for row in ws.iter_rows(min_row=2):
+        row[-1].alignment=Alignment(wrap_text=True)
+        ws.row_dimensions[row[0].row].height=65
+    ws=wb.create_sheet("Análise paralela")
+    ws.append(["Amostra","Dimensão","Ordem","Autovalor Pearson","Percentil 95% permutação","Superior ao P95"])
+    for d in completo["dimensional"]:
+        for j,(a,b) in enumerate(zip(d["autovalores"],d["p95"]),1):
+            ws.append([d["amostra"],d["dimensao"],j,float(a),float(b),bool(a>b)])
+    formatar_folha(ws,{4:"0.0000",5:"0.0000"})
+    ws=wb.create_sheet("Cargas fatoriais")
+    maxf=max([0]+[d["cargas"].shape[1] for d in completo["dimensional"] if d["cargas"] is not None])
+    ws.append(["Amostra","Dimensão","Critério","Comunalidade","AFE convergiu"]+[f"Fator {i}" for i in range(1,maxf+1)])
+    for d in completo["dimensional"]:
+        l=d["cargas"]
+        if l is not None:
+            for i,item in enumerate(d["itens"]):
+                ws.append([d["amostra"],d["dimensao"],item,float((l[i]**2).sum()),bool(d["convergiu"])]+[float(v) for v in l[i]])
+    formatar_folha(ws,{4:"0.0000"}|{i:"0.0000" for i in range(6,6+maxf)})
+    ws=wb.create_sheet("Correlações policóricas")
+    ws.append(["Amostra","Dimensão","Item 1","Item 2","ρ estimado","Fronteira","N.º células vazias","Categoria rara"])
+    for row in completo["pares"]:
+        ws.append([excel_num(v) if isinstance(v,(float,np.floating)) else v for v in row])
+    formatar_folha(ws,{5:"0.0000"})
+    ws=wb.create_sheet("Metodologia complementar")
+    ws.append(["Método","Descrição e limitações"])
+    linhas=[
+        ("Bootstrap",f"{completo['bootstrap']} reamostragens dos participantes (casos completos); IC percentil 95%; não calculado se <95% réplicas válidas ou <100."),
+        ("Alfa ordinal","Alfa padronizado da matriz policórica/tetracórica; modelo normal latente bivariado, limiares empíricos e MLE de dois passos; categorias vazias omitidas, sem pseudocontagens."),
+        ("Matriz policórica","Autovalor mínimo, pares no limite ±0,995, categorias marginais raras (<=5) e células conjuntas vazias. Se matriz não PSD, valor bruto não deve ser interpretado como fiabilidade."),
+        ("Sensibilidade","Truncamento de autovalores a 10⁻⁶ e renormalização da diagonal. Valor regularizado não substitui um modelo ordinal adequado, nem corrige a validade."),
+        ("Ómega","Modelo congenérico unifatorial por mínimos quadrados não ponderados nas correlações Pearson e conversão para unidades originais; reportados RMSR e cargas. Não é ómega ordinal nem ómega hierárquico."),
+        ("Item-total","Correlação Pearson entre o item e soma dos restantes; alfa se excluído, mantendo as mesmas linhas completas. Nenhum item eliminado automaticamente."),
+        ("Frequências","Percentagem de categoria 1 ou 3 na amostra completa da escala; a interpretação substantiva segue o código original das respostas."),
+        ("Análise paralela",f"{completo['simulacoes']} permutações independentes de cada coluna; autovalores Pearson/ACP comparados ao percentil 95%; retenção consecutiva desde o primeiro."),
+        ("AFE","Eixos principais na matriz Pearson, rotação ortogonal varimax, apenas se análise paralela sugerir componentes. Advertências sobre fronteira e convergência. Não é AFC."),
+        ("KMO/Bartlett","Diagnósticos de fatorabilidade na matriz Pearson; Bartlett aproximação sob normalidade, limitada em itens ordinais."),
+        ("Âmbito","Fiabilidade completa global e por domínio; dimensionalidade e pares policóricos detalhados apenas nas seis escalas globais. Sem teste de igualdade de alfa nem análise multivariável."),
+        ("Referências","Cronbach (1951), doi:10.1007/BF02310555; Gadermann, Guhn & Zumbo (2012); Dunn et al. (2014), doi:10.1111/bjop.12046; Horn (1965), doi:10.1007/BF02289447.")
+    ]
+    for row in linhas: ws.append(row)
+    formatar_folha(ws)
+    ws.column_dimensions["B"].width=115
+    for row in ws.iter_rows(min_row=2):
+        row[1].alignment=Alignment(wrap_text=True,vertical="center")
+        ws.row_dimensions[row[0].row].height=60
+    ws=wb.create_sheet("Texto para artigo")
+    ws.append(["Secção","Texto gerado — rever antes de publicar"])
+    for row in interpretar_artigo(completo): ws.append(row)
+    formatar_folha(ws)
+    ws.column_dimensions["B"].width=115
+    for row in ws.iter_rows(min_row=2):
+        row[1].alignment=Alignment(wrap_text=True,vertical="center")
+        ws.row_dimensions[row[0].row].height=max(36,min(220,math.ceil(len(row[1].value)/95)*16+14))
+
+
+def figuras_completas(completo):
+    from matplotlib.figure import Figure
+    from matplotlib.ticker import FuncFormatter, MultipleLocator
+    fig=Figure(figsize=(10.5,9.5),constrained_layout=True,facecolor="white")
+    axs=fig.subplots(3,2,squeeze=False)
+    maior=max([1]+[float(d["autovalores"][0]) for d in completo["dimensional"] if len(d["autovalores"])])
+    for ax,d in zip(axs.ravel(),completo["dimensional"]):
+        eig=d["autovalores"]; p95=d["p95"]
+        if len(p95):
+            xx=np.arange(1,len(eig)+1)
+            ax.plot(xx,eig,"o-",ms=3,color="#0072B2",label="Observado (Pearson)")
+            ax.plot(xx,p95,"--",color="#D55E00",label="P95 permutação")
+        ax.set_title(f"{d['amostra']} — {d['dimensao']}\nComponentes retidos: {d['fatores'] if d['fatores'] is not None else 'N/A'}",fontsize=10)
+        ax.set_xlabel("Componente"); ax.set_ylabel("Autovalor")
+        ax.set_ylim(-.04,maior*1.08); ax.set_xlim(.5,31.5); ax.set_xticks([1,5,10,15,20,25,30])
+        ax.grid(alpha=.2)
+        ax.spines["top"].set_visible(False); ax.spines["right"].set_visible(False)
+    handles,labels=axs.ravel()[0].get_legend_handles_labels()
+    if handles: axs.ravel()[0].legend(handles,labels,loc="upper right",frameon=False,fontsize=8)
+    fig.suptitle("Análise paralela por dimensão e grupo",fontsize=14,fontweight="bold")
+    fig2=Figure(figsize=(12,7),constrained_layout=True,facecolor="white")
+    axes=fig2.subplots(2,1,squeeze=False).ravel()
+    for ax,dim in zip(axes,DIMENSOES):
+        for nome,cor in zip(completo["nomes"],("#0072B2","#D55E00","#009E73")):
+            vals={r[3]:r[12] for r in completo["itens"] if r[0]==nome and r[1]==dim and r[2]=="Global"}
+            ax.plot(range(1,32),[vals.get(i,math.nan) for i in ITENS],"o-",ms=3,label=nome,color=cor)
+        ax.axhline(0,color="gray",lw=.8)
+        ax.axhline(.30,color="gray",linestyle="--",lw=1,label="Referência exploratória: 0,30")
+        ax.set_title(dim,loc="left",fontweight="bold")
+        ax.set_xticks(range(1,32)); ax.set_xticklabels(ITENS,rotation=70,fontsize=8)
+        ax.set_ylabel("r item-total corrigida"); ax.set_ylim(-1.02,1.02)
+        ax.yaxis.set_major_locator(MultipleLocator(.2))
+        ax.yaxis.set_major_formatter(FuncFormatter(lambda x,_:f"{x:.1f}".replace(".",",")))
+        ax.grid(alpha=.18)
+        ax.spines["top"].set_visible(False); ax.spines["right"].set_visible(False)
+    axes[0].legend(loc="upper center",ncol=4,frameon=False,fontsize=8)
+    fig2.suptitle("Correlação item-total corrigida (31 critérios)",fontsize=14,fontweight="bold")
+    fig3=Figure(figsize=(8.5,5.5),constrained_layout=True,facecolor="white")
+    ax=fig3.subplots()
+    globais=[e for e in completo["escalas"] if e["dominio"]=="Global"]
+    y=list(range(len(globais)))[::-1]
+    valores=[]
+    for j,(e,yy) in enumerate(zip(globais,y)):
+        cor="#0072B2" if e["dimensao"]=="Importância" else "#D55E00"
+        a,li,ls=e["alfa"],e["ic_inf"],e["ic_sup"]
+        if math.isfinite(li) and math.isfinite(ls):
+            ax.hlines(yy,li,ls,color=cor,lw=2)
+            ax.vlines([li,ls],yy-.12,yy+.12,color=cor,lw=1.5)
+            valores.extend([li,ls])
+        if math.isfinite(a):
+            ax.scatter(a,yy,color=cor,s=48,zorder=3)
+            valores.append(a)
+            ax.annotate(adora_fmt(a,3),(a,yy),xytext=(0,8),textcoords="offset points",ha="center",fontsize=9,
+                        bbox={"facecolor":"white","edgecolor":"none","pad":1.1})
+    ax.axvline(.70,color="#64748b",linestyle="--",label="Referência convencional: 0,70")
+    ax.set_yticks(y,[f"{e['amostra']} — {e['dimensao']}" for e in globais])
+    ax.set_ylim(-.5,len(y)-.25)
+    ax.set_xlim(min(0,min(valores,default=0)-.05),1.03)
+    ax.set_xlabel("Alfa de Cronbach clássico")
+    ax.xaxis.set_major_formatter(FuncFormatter(lambda x,_:f"{x:.1f}".replace(".",",")))
+    ax.grid(axis="x",alpha=.2); ax.set_axisbelow(True)
+    ax.spines["top"].set_visible(False); ax.spines["right"].set_visible(False)
+    ax.legend(loc="lower center",frameon=False,bbox_to_anchor=(.5,-.17))
+    ax.set_title("Alfa clássico e intervalos de confiança bootstrap de 95%",fontsize=12,fontweight="bold")
+    return [("cronbach_analise_paralela",fig),("cronbach_item_total",fig2),("cronbach_ic95",fig3)]
+
+
+
+
+def gerar_relatorio_completo(origem,destino,graficos=None,progresso=None):
+    grupos=adora_ler_questionario(origem)
+    resultados=adora_analisar(grupos)
+    completo=adora_analisar_completo(grupos,resultados,repeticoes=2000,simulacoes=500,progresso=progresso)
+    adora_exportar_excel(destino,resultados,grupos,origem,completo)
+    if graficos is not None:adora_exportar_graficos(graficos,resultados,grupos,completo)
+    return grupos,resultados,completo
+
+
+def interface():
+    import tkinter as tk
+    from tkinter import ttk, filedialog, messagebox
+    root=tk.Tk();root.title('Fiabilidade do questionário');root.geometry('1180x800');root.minsize(1000,660)
+    root.configure(bg='#f3f5f7')
+    style=ttk.Style(root)
+    style.configure('TFrame',background='#f3f5f7')
+    style.configure('TLabelframe',background='#f3f5f7')
+    style.configure('TLabelframe.Label',font=('Arial',10,'bold'),background='#f3f5f7',foreground='#163a52')
+    style.configure('TLabel',background='#f3f5f7',foreground='#203341')
+    style.configure('TCheckbutton',background='#f3f5f7')
+    style.configure('Calcular.TButton',font=('Arial',11,'bold'),padding=(16,8))
+    painel=ttk.Frame(root,padding=16);painel.pack(fill='both',expand=True)
+    dados={'path':'','nomes':(), 'folhas':(), 'grupos':(), 'resultado':None}
+    caminho=tk.StringVar(value='Nenhum ficheiro carregado')
+    estado=tk.StringVar(value='Carregue o ficheiro Excel para começar.')
+    global_=tk.BooleanVar(value=False)
+    infos=[tk.StringVar(value='Sem dados'),tk.StringVar(value='Sem dados')]
+    contagens=[tk.StringVar(value='0 itens selecionados'),tk.StringVar(value='0 itens selecionados')]
+    ttk.Label(painel,text='Fiabilidade do questionário',font=('Arial',19,'bold')).pack(anchor='w',pady=(0,8))
+    topo=ttk.Frame(painel);topo.pack(fill='x',pady=(0,8))
+    ttk.Button(topo,text='Carregar ficheiro Excel…',command=lambda:abrir()).pack(side='left')
+    ttk.Entry(topo,textvariable=caminho,state='readonly').pack(side='left',fill='x',expand=True,padx=8)
+    opcoes=ttk.Button(topo,text='Opções de leitura',command=lambda:configurar(),state='disabled');opcoes.pack(side='right')
+    lista_area=ttk.Frame(painel);lista_area.pack(fill='both',expand=True)
+    lista_area.columnconfigure(0,weight=1,uniform='listas');lista_area.columnconfigure(1,weight=1,uniform='listas');lista_area.rowconfigure(0,weight=1)
+    listas=[]
+    for i in range(2):
+        frame=ttk.LabelFrame(lista_area,text=f'Itens do grupo {i+1}',padding=8);frame.grid(row=0,column=i,sticky='nsew',padx=(0,5) if i==0 else (5,0))
+        frame.columnconfigure(0,weight=1);frame.rowconfigure(1,weight=1)
+        ttk.Label(frame,textvariable=infos[i]).grid(row=0,column=0,sticky='w',pady=(0,4))
+        li=tk.Listbox(frame,selectmode='extended',exportselection=False,height=9,bg='white',fg='#163a52',selectbackground='#27668a',selectforeground='white',font=('Arial',10),borderwidth=1,highlightthickness=0)
+        li.grid(row=1,column=0,sticky='nsew');listas.append(li)
+        sy=ttk.Scrollbar(frame,command=li.yview);sy.grid(row=1,column=1,sticky='ns')
+        sx=ttk.Scrollbar(frame,orient='horizontal',command=li.xview);sx.grid(row=2,column=0,sticky='ew');li.configure(yscrollcommand=sy.set,xscrollcommand=sx.set)
+        linha=ttk.Frame(frame);linha.grid(row=3,column=0,sticky='ew',pady=(5,0))
+        ttk.Button(linha,text='Todas',command=lambda n=i:selecionar_todas(n)).pack(side='left')
+        ttk.Button(linha,text='Limpar',command=lambda n=i:limpar(n)).pack(side='left',padx=(4,0))
+        ttk.Label(linha,textvariable=contagens[i]).pack(side='right')
+        li.bind('<<ListboxSelect>>',lambda e:alteracao())
+    acoes=ttk.Frame(painel);acoes.pack(fill='x',pady=(8,10))
+    ttk.Label(acoes,text='Selecione os itens (Ctrl/Shift) do mesmo construto.').pack(side='left')
+    botimp=ttk.Button(acoes,text='Importância',command=lambda:selecionar_tipo('Importância'),state='disabled');botimp.pack(side='left',padx=(12,3))
+    botdif=ttk.Button(acoes,text='Dificuldade',command=lambda:selecionar_tipo('Dificuldade'),state='disabled');botdif.pack(side='left',padx=3)
+    ttk.Button(acoes,text='Calcular',style='Calcular.TButton',command=lambda:calcular()).pack(side='right')
+    ttk.Checkbutton(acoes,text='Amostra global',variable=global_,command=lambda:alteracao()).pack(side='right',padx=9)
+    resultados=ttk.Frame(painel);resultados.pack(fill='x')
+    valores=[tk.StringVar(value='—') for _ in range(4)]
+    for j,titulo in enumerate(['Alfa de Cronbach','Ómega de McDonald','IC 95% do alfa','Análise de itens']):
+        resultados.columnconfigure(j,weight=1,uniform='resultado')
+        caixa=ttk.LabelFrame(resultados,text=titulo,padding=10);caixa.grid(row=0,column=j,sticky='nsew',padx=(0 if j==0 else 4,0 if j==3 else 4));caixa.columnconfigure(0,weight=1)
+        texto=tk.Label(caixa,textvariable=valores[j],height=4,bg='white',fg='#163a52',font=('Consolas',10,'bold') if j==3 else ('Arial',11,'bold'),anchor='w',justify='left',padx=7,pady=4)
+        texto.grid(row=0,column=0,sticky='ew')
+        if j==3:
+            detalhe=ttk.Button(caixa,text='Ver itens…',state='disabled',command=lambda:ver_itens());detalhe.grid(row=1,column=0,sticky='ew',pady=(5,0))
+    observ=ttk.Frame(painel);observ.pack(fill='both',pady=(12,6))
+    cab=ttk.Frame(observ);cab.pack(fill='x',pady=(0,4))
+    ttk.Label(cab,text='Observações',font=('Arial',12,'bold')).pack(side='left')
+    guardar=ttk.Button(cab,text='Guardar resultados em Excel…',state='disabled',command=lambda:guardar_excel());guardar.pack(side='right')
+    relatorio=ttk.Button(cab,text='Relatório ADORA completo…',state='disabled',command=lambda:relatorio_completo());relatorio.pack(side='right',padx=6)
+    corpo=ttk.Frame(observ);corpo.pack(fill='both',expand=True)
+    txt=tk.Text(corpo,height=10,wrap='word',font=('Arial',10),bg='white',fg='#203341',padx=8,pady=7,borderwidth=1,relief='solid',highlightthickness=0)
+    s=ttk.Scrollbar(corpo,command=txt.yview);s.pack(side='right',fill='y');txt.pack(fill='both',expand=True);txt.configure(yscrollcommand=s.set,state='disabled')
+    ttk.Label(painel,textvariable=estado).pack(anchor='w',pady=(2,0))
+
+    def mostrar_texto(t):
+        txt.configure(state='normal');txt.delete('1.0','end')
+        txt.tag_configure('titulo',font=('Arial',10,'bold'),foreground='#163a52')
+        txt.tag_configure('conclusao',font=('Arial',10,'bold'),foreground='#163a52')
+        for linha in t.split('\n'):
+            tag='conclusao' if linha=='CONCLUSÃO FINAL' else 'titulo' if linha.startswith(('GRUPO 1 —','GRUPO 2 —','GLOBAL —','CRITÉRIOS E LIMITAÇÕES')) else None
+            txt.insert('end',linha+'\n',tag or ())
+        txt.configure(state='disabled');txt.see('1.0')
+
+    def selecao():return [tuple(l.get(j) for j in l.curselection()) for l in listas]
+
+    def alteracao():
+        for c,cs in zip(contagens,selecao()):c.set(f'{len(cs)} itens selecionados')
+        dados['resultado']=None
+        for v in valores:v.set('—')
+        guardar.configure(state='disabled');detalhe.configure(state='disabled')
+        mostrar_texto('')
+        if dados['path']:estado.set('Selecione os itens e clique em Calcular.')
+
+    def selecionar_todas(i):
+        listas[i].selection_set(0,'end');alteracao()
+
+    def limpar(i):
+        listas[i].selection_clear(0,'end');alteracao()
+
+    def selecionar_tipo(tipo):
+        for li,g in zip(listas,dados['grupos']):
+            li.selection_clear(0,'end')
+            if g is None:continue
+            for i,c in enumerate(g.columns):
+                if g.attrs.get('tipos',{}).get(c)==tipo:li.selection_set(i)
+        alteracao()
+
+    def carregar(path,nomes,folhas,limites=(None,None)):
+        if folhas[0]==folhas[1]:raise ValueError('Escolha duas folhas diferentes.')
+        grupos=tuple(ler_folha(path,f,h) if f!=SEM_GRUPO else None for f,h in zip(folhas,limites))
+        dados.update(path=path,nomes=tuple(nomes),folhas=tuple(folhas),grupos=grupos)
+        caminho.set(path);opcoes.configure(state='normal')
+        for li,g,info,f in zip(listas,grupos,infos,folhas):
+            li.delete(0,'end')
+            if g is not None:
+                for c in g.columns:li.insert('end',c)
+                info.set(f'{f}  ·  {len(g)} participantes  ·  Cabeçalho: {g.attrs["cabecalho"]}')
+            else:info.set('Sem segundo grupo')
+        for t,bot in [('Importância',botimp),('Dificuldade',botdif)]:
+            existe=any(g is not None and t in g.attrs['tipos'].values() for g in grupos)
+            bot.configure(state='normal' if existe else 'disabled')
+        relatorio.configure(state='normal' if all(g is not None and g.attrs.get('adora') for g in grupos) else 'disabled')
+        global_.set(False);alteracao();estado.set('Ficheiro carregado. Selecione os itens em cada grupo.')
+
+    def abrir():
+        path=filedialog.askopenfilename(parent=root,filetypes=[('Excel','*.xlsx *.xlsm')])
+        if not path:return
+        try:
+            with pd.ExcelFile(path,engine='openpyxl') as x:nomes=x.sheet_names
+            carregar(path,nomes,selecionar_folhas(nomes))
+        except Exception as erro:messagebox.showerror('Não foi possível carregar',str(erro),parent=root)
+
+    def configurar():
+        if not dados['path']:return
+        j=tk.Toplevel(root);j.title('Opções de leitura');j.transient(root);j.grab_set();j.resizable(False,False)
+        frm=ttk.Frame(j,padding=14);frm.pack(fill='both',expand=True)
+        fs=[tk.StringVar(value=f) for f in dados['folhas']]
+        hs=[tk.StringVar(value=str(g.attrs['cabecalho']) if g is not None else 'Auto') for g in dados['grupos']]
+        for i in range(2):
+            ttk.Label(frm,text=f'Grupo {i+1}').grid(row=i,column=0,padx=4,pady=5)
+            ttk.Combobox(frm,textvariable=fs[i],values=list(dados['nomes'])+([SEM_GRUPO] if i else []),width=30,state='readonly').grid(row=i,column=1,padx=5)
+            ttk.Label(frm,text='Cabeçalho (linha)').grid(row=i,column=2,padx=5)
+            ttk.Entry(frm,textvariable=hs[i],width=8).grid(row=i,column=3,padx=5)
+        ttk.Label(frm,text='Indique Auto para identificar o cabeçalho automaticamente.').grid(row=2,column=0,columnspan=4,sticky='w',pady=4)
+        def aplicar():
+            try:
+                linhas=tuple(None if h.get().strip().casefold()=='auto' else int(h.get()) for h in hs)
+                carregar(dados['path'],dados['nomes'],tuple(f.get() for f in fs),linhas);j.destroy()
+            except Exception as e:messagebox.showerror('Opções inválidas',str(e),parent=j)
+        ttk.Button(frm,text='Aplicar',command=aplicar).grid(row=3,column=0,columnspan=4,sticky='ew',pady=(8,0))
+
+    def calcular():
+        if not dados['path']:messagebox.showinfo('Ficheiro Excel','Carregue primeiro um ficheiro Excel.',parent=root);return
+        cs=selecao();gs=dados['grupos']
+        if not any(cs):messagebox.showinfo('Seleção','Selecione pelo menos dois itens num grupo.',parent=root);return
+        for g,sel in zip(gs,cs):
+            tipos=tipos_selecao(g,sel)
+            if 'Importância' in tipos and 'Dificuldade' in tipos:
+                if not messagebox.askyesno('Dimensões diferentes','A seleção contém itens de Importância e de Dificuldade. Devem ser analisados separadamente, a menos que façam parte de um construto comum comprovado. Continuar?',parent=root):return
+        if global_.get() and not messagebox.askyesno('Amostra global','Confirma que os itens selecionados medem o mesmo construto e estão na mesma ordem e codificação em ambos os grupos?',parent=root):return
+        try:
+            root.configure(cursor='watch');estado.set('A calcular a fiabilidade e o bootstrap (2 000 replicações)…');root.update_idletasks()
+            r,it,mp=calcular_selecao(gs,cs,global_.get())
+            dados['resultado']=(r,it,mp)
+            cards,obs=resumo_visual(r,it)
+            for v,t in zip(valores,cards):v.set(t)
+            mostrar_texto(obs);guardar.configure(state='normal');detalhe.configure(state='normal');estado.set('Cálculo concluído. Consulte os valores e observações.')
+        except Exception as e:estado.set('Cálculo não concluído.');messagebox.showerror('Erro no cálculo',str(e),parent=root)
+        finally:root.configure(cursor='')
+
+    def ver_itens():
+        if dados['resultado'] is None:return
+        _,it,_=dados['resultado'];j=tk.Toplevel(root);j.title('Análise de itens');j.geometry('1100x580')
+        frm=ttk.Frame(j,padding=12);frm.pack(fill='both',expand=True)
+        ttk.Label(frm,text='Relação de cada item com a escala e com os restantes itens',font=('Arial',12,'bold')).pack(anchor='w',pady=(0,6))
+        ttk.Label(frm,text='Todos os itens são apresentados: sem alerta, a rever ou indefinido. Faça duplo clique para ver os detalhes.').pack(anchor='w',pady=(0,6))
+        f=ttk.Frame(frm);f.pack(fill='both',expand=True);f.rowconfigure(0,weight=1);f.columnconfigure(0,weight=1)
+        cols=[('grupo','Grupo',90),('codigo','Item',60),('estado','Estado',100),('r','r item-total',100),('media','r médio c/ outros',125),('a','α sem item',105),('delta','Δ α',72),('nome','Descrição do item',410),('obs','Observações',390)]
+        tree=ttk.Treeview(f,columns=[c[0] for c in cols],show='headings')
+        for c,n,w in cols:tree.heading(c,text=n);tree.column(c,width=w,anchor='w')
+        tree.tag_configure('rever',background='#fff0d6');tree.tag_configure('ind',background='#e8edf2')
+        for _,v in it.iterrows():
+            a=v['Correlação item-total corrigida'];delta=v['Variação de alfa'];status=v['Estado']
+            tag=('rever',) if status=='A rever' else ('ind',) if status=='Indefinido' else ()
+            tree.insert('','end',values=(v['Grupo'],v['Código do item'],status,fmt(a),fmt(v['r médio com outros itens']),fmt(v['Alfa sem o item']),fmt(delta),v['Item'],v['Observações']),tags=tag)
+        tree.grid(row=0,column=0,sticky='nsew');sy=ttk.Scrollbar(f,command=tree.yview);sy.grid(row=0,column=1,sticky='ns');sx=ttk.Scrollbar(f,orient='horizontal',command=tree.xview);sx.grid(row=1,column=0,sticky='ew');tree.configure(yscrollcommand=sy.set,xscrollcommand=sx.set)
+        def mostrar(e):
+            sel=tree.selection()
+            if sel:
+                v=tree.item(sel[0],'values');messagebox.showinfo('Item',f'{v[0]} — {v[1]} — {v[2]}\n\n{v[7]}\n\nCorrelação item-total: {v[3]}\nCorrelação média com outros itens: {v[4]}\nAlfa sem item: {v[5]}\nVariação: {v[6]}\n\n{v[8]}',parent=j)
+        tree.bind('<Double-1>',mostrar)
+
+    def relatorio_completo():
+        destino=filedialog.asksaveasfilename(parent=root,defaultextension='.xlsx',initialfile=Path(dados['path']).stem+'_ADORA_completo.xlsx',filetypes=[('Excel','*.xlsx')])
+        if not destino:return
+        pasta=Path(destino).with_suffix('').with_name(Path(destino).stem+'_graficos')
+        try:
+            root.configure(cursor='watch');relatorio.configure(state='disabled')
+            def progresso(msg):estado.set(msg);root.update_idletasks()
+            progresso('A preparar a análise completa ADORA…')
+            gs,rs,comp=gerar_relatorio_completo(dados['path'],destino,pasta,progresso)
+            # Preenche os quatro campos com Importância e apresenta todo o relatório nas observações.
+            selecionar_tipo('Importância');global_.set(True)
+            r,it,mp=calcular_selecao(dados['grupos'],selecao(),True)
+            dados['resultado']=(r,it,mp)
+            cards,obs= resumo_visual(r,it)
+            for v,t in zip(valores,cards):v.set(t)
+            guardar.configure(state='normal');detalhe.configure(state='normal')
+            mostrar_texto('Os quatro campos apresentam Importância (31 itens). Para Dificuldade, selecione Dificuldade e Calcular. O relatório completo foi guardado em Excel.\n\n'+obs)
+            estado.set('Relatório completo e gráficos guardados.')
+            messagebox.showinfo('Concluído',f'Relatório completo: {destino}\nGráficos: {pasta}',parent=root)
+        except Exception as e:estado.set('Relatório não concluído.');messagebox.showerror('Erro ADORA',str(e),parent=root)
+        finally:root.configure(cursor='');relatorio.configure(state='normal')
+
+    def guardar_excel():
+        if dados['resultado'] is None:return
+        destino=filedialog.asksaveasfilename(parent=root,defaultextension='.xlsx',initialfile=Path(dados['path']).stem+'_fiabilidade.xlsx',filetypes=[('Excel','*.xlsx')])
+        if not destino:return
+        try:
+            exportar_excel(destino,*dados['resultado'],origem=dados['path'],configuracao='; '.join(f'{f}: cabeçalho {g.attrs["cabecalho"]}' for f,g in zip(dados['folhas'],dados['grupos']) if g is not None))
+            estado.set('Excel guardado: '+destino)
+            messagebox.showinfo('Concluído','Resultados guardados com sucesso.',parent=root)
+        except Exception as e:messagebox.showerror('Erro ao guardar',str(e),parent=root)
+
+    root.mainloop()
+
+
+if __name__=='__main__':
+    try:
+        interface()
+    except ImportError as erro:
+        print('Biblioteca em falta:',erro)
+        print('Instale: conda install numpy pandas scipy openpyxl matplotlib')
+        raise
